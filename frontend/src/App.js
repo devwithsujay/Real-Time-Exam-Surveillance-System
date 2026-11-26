@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Camera, AlertTriangle, Users, Activity, Bell, ChevronLeft,
   X, Play, Pause, Download, Shield, LogOut, Sun, Moon, Film,
-  RotateCcw, Loader2
+  RotateCcw, Loader2, Trash2
 } from 'lucide-react';
 import ExamMonitor from './components/ExamMonitor';
 import AlertPanel from './components/AlertPanel';
@@ -426,6 +426,37 @@ function SurveillanceDashboard() {
     }
   };
 
+  const handleDeleteExam = async (examId) => {
+    const targetId = examId || exam?.exam_id || selectedExamId;
+    if (!targetId) return;
+    if (!window.confirm('Are you sure you want to delete this exam session? All candidate attendance records and telemetry will be removed.')) {
+      return;
+    }
+    try {
+      await api.exams.delete(targetId);
+      examCacheRef.current.delete(targetId);
+      setExamsList(prev => prev.filter(e => e.exam_id !== targetId));
+      if (exam?.exam_id === targetId || selectedExamId === targetId) {
+        setExam(null);
+        setSelectedExamId(null);
+      }
+      await fetchExams();
+    } catch (err) {
+      alert(`Failed to delete exam: ${err.message || 'Server error'}`);
+    }
+  };
+
+  const handleCleanupZeroAnomalyExams = async () => {
+    if (!window.confirm('Delete all concluded exams that have 0 anomalies?')) return;
+    try {
+      const res = await api.exams.cleanupZeroAnomalies();
+      alert(`Cleaned up ${res.deleted_count || 0} empty ended exam(s).`);
+      await fetchExams();
+    } catch (err) {
+      alert(`Cleanup failed: ${err.message || 'Server error'}`);
+    }
+  };
+
   const handleCheckInParticipant = async (participantId) => {
     try {
       await api.participants.checkIn(participantId);
@@ -667,6 +698,15 @@ function SurveillanceDashboard() {
                     {examsList.length}
                   </span>
                 )}
+                {isAdmin && (
+                  <button
+                    onClick={handleCleanupZeroAnomalyExams}
+                    className="text-[10px] text-[#86868b] hover:text-[#ff3b30] transition-colors cursor-pointer ml-1 underline"
+                    title="Clean up ended exams that have 0 recorded anomalies"
+                  >
+                    Prune Empty
+                  </button>
+                )}
               </div>
               <button
                 onClick={() => setSidebarOpen(false)}
@@ -757,6 +797,16 @@ function SurveillanceDashboard() {
                       className="w-full ess-btn-danger text-xs py-2 rounded-xl font-medium disabled:opacity-50"
                     >
                       <Pause size={12} className="fill-white" /> End Session
+                    </button>
+                  )}
+                  {displayExam.status === 'ENDED' && (
+                    <button
+                      onClick={() => handleDeleteExam(displayExam.exam_id)}
+                      disabled={loading || Boolean(displayExam._optimistic)}
+                      className="w-full ess-btn-secondary text-xs py-2 rounded-xl font-medium text-[#ff3b30] hover:bg-[#ff3b30]/10 border border-[#ff3b30]/20 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                      title="Permanently delete this ended exam session"
+                    >
+                      <Trash2 size={12} /> Delete Session
                     </button>
                   )}
                 </>
@@ -939,6 +989,8 @@ function SurveillanceDashboard() {
                   ws={ws}
                   connected={connected}
                   registerFrameHandler={registerFrameHandler}
+                  isAdmin={isAdmin}
+                  onDeleteExam={handleDeleteExam}
                   onExamUpdate={(updated) => {
                     if (updated?.exam_id) examCacheRef.current.delete(updated.exam_id);
                     setExam(updated);

@@ -7,6 +7,41 @@ import {
 } from 'lucide-react';
 import { api } from '../services/api';
 
+function AlertMediaPreview({ eventId }) {
+  const [videoFailed, setVideoFailed] = useState(false);
+  const [imgFailed, setImgFailed] = useState(false);
+
+  if (imgFailed && videoFailed) {
+    return (
+      <div className="text-xs font-mono text-slate-400 p-4 text-center">
+        No video clip or screenshot available for this event
+      </div>
+    );
+  }
+
+  if (videoFailed) {
+    return (
+      <img
+        src={`/api/events/${eventId}/screenshot`}
+        alt="Evidentiary Screenshot"
+        className="w-full h-full object-contain"
+        onError={() => setImgFailed(true)}
+      />
+    );
+  }
+
+  return (
+    <video
+      controls
+      autoPlay={false}
+      preload="metadata"
+      src={`/api/events/${eventId}/clip`}
+      className="w-full h-full object-contain"
+      onError={() => setVideoFailed(true)}
+    />
+  );
+}
+
 function AlertPanel({ alerts, participants, onViewIncident }) {
   const [filterSeverity, setFilterSeverity] = useState('all');
   const [filterType, setFilterType] = useState('all');
@@ -31,7 +66,8 @@ function AlertPanel({ alerts, participants, onViewIncident }) {
   }, [participants]);
 
   const filteredAlerts = useMemo(() => alerts.filter(alert => {
-    const effStatus = statusOverrides[alert.event_id] || alert.status || 'PRELIMINARY';
+    const override = statusOverrides[alert.event_id];
+    const effStatus = (typeof override === 'object' ? override?.status : override) || alert.status || 'PRELIMINARY';
     if (filterSeverity !== 'all' && alert.severity !== filterSeverity) return false;
     if (filterType !== 'all' && alert.event_type !== filterType) return false;
     if (filterStatus !== 'all' && effStatus !== filterStatus) return false;
@@ -90,7 +126,17 @@ function AlertPanel({ alerts, participants, onViewIncident }) {
     setActionError(null);
     try {
       await api.events.updateStatus(eventId, newStatus, notes);
-      setStatusOverrides(prev => ({ ...prev, [eventId]: newStatus }));
+      setStatusOverrides(prev => {
+        const existing = prev[eventId];
+        const existingData = typeof existing === 'object' ? existing.analysis_data : undefined;
+        return {
+          ...prev,
+          [eventId]: {
+            status: newStatus,
+            analysis_data: existingData,
+          }
+        };
+      });
     } catch (err) {
       console.error('Failed to update event status:', err);
       setActionError(`Failed to update: ${err.message || 'Server error'}`);
@@ -106,7 +152,13 @@ function AlertPanel({ alerts, participants, onViewIncident }) {
     try {
       const updated = await api.events.rerunAnalysis(eventId);
       if (updated && updated.status) {
-        setStatusOverrides(prev => ({ ...prev, [eventId]: updated.status }));
+        setStatusOverrides(prev => ({
+          ...prev,
+          [eventId]: {
+            status: updated.status,
+            analysis_data: updated.analysis_data
+          }
+        }));
       }
     } catch (err) {
       console.error('Failed to rerun AI analysis:', err);
@@ -313,7 +365,8 @@ function AlertPanel({ alerts, participants, onViewIncident }) {
 
                       {/* Anomaly State Machine Badge */}
                       {(() => {
-                        const effStatus = statusOverrides[alert.event_id] || alert.status || 'PRELIMINARY';
+                        const override = statusOverrides[alert.event_id];
+                        const effStatus = (typeof override === 'object' ? override?.status : override) || alert.status || 'PRELIMINARY';
                         const sStyle = statusStyles[effStatus] || statusStyles.PRELIMINARY;
                         return (
                           <span
@@ -407,26 +460,7 @@ function AlertPanel({ alerts, participants, onViewIncident }) {
 
                         {alert.event_id ? (
                           <div className="rounded-2xl overflow-hidden border border-black/[0.08] dark:border-white/[0.10] bg-black aspect-video flex items-center justify-center shadow-md relative">
-                            <video
-                              controls
-                              autoPlay={false}
-                              preload="metadata"
-                              src={`/api/events/${alert.event_id}/clip`}
-                              className="w-full h-full object-contain"
-                              onError={(e) => {
-                                e.currentTarget.style.display = 'none';
-                                const fallbackImg = e.currentTarget.parentElement.querySelector('.fallback-screenshot');
-                                if (fallbackImg) fallbackImg.style.display = 'block';
-                              }}
-                            />
-                            <img
-                              src={`/api/events/${alert.event_id}/screenshot`}
-                              alt="Evidentiary Screenshot"
-                              className="fallback-screenshot w-full h-full object-contain hidden"
-                              onError={(e) => {
-                                e.currentTarget.parentElement.innerHTML = '<div class="text-xs font-mono text-slate-400 p-4 text-center">No video clip or screenshot available for this event</div>';
-                              }}
-                            />
+                            <AlertMediaPreview key={alert.event_id} eventId={alert.event_id} />
                           </div>
                         ) : (
                           <div className="rounded-2xl border border-black/[0.08] dark:border-white/[0.08] bg-black/5 dark:bg-white/5 aspect-video flex flex-col items-center justify-center text-[#86868b]">
@@ -475,17 +509,28 @@ function AlertPanel({ alerts, participants, onViewIncident }) {
                         </div>
 
                         {/* Vision-Language Model (VLM) Reasoning */}
-                        {(alert.details?.vlm_response || alert.analysis_data?.vlm_response || alert.analysis_data?.vlm_reasoning) && (
-                          <div className="bg-[#0071e3]/5 dark:bg-[#0071e3]/10 border border-[#0071e3]/20 rounded-2xl p-4 shadow-xs">
-                            <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0071e3] dark:text-[#0a84ff] mb-1.5">
-                              <Sparkles size={13} />
-                              <span>Multimodal VLM Review</span>
+                        {(() => {
+                          const override = statusOverrides[alert.event_id];
+                          let aData = (typeof override === 'object' && override?.analysis_data)
+                            ? override.analysis_data
+                            : alert.analysis_data;
+                          if (typeof aData === 'string') {
+                            try { aData = JSON.parse(aData); } catch (e) { aData = {}; }
+                          }
+                          const vlmReasoning = alert.details?.vlm_response || aData?.vlm_response || aData?.vlm_reasoning;
+                          if (!vlmReasoning) return null;
+                          return (
+                            <div className="bg-[#0071e3]/5 dark:bg-[#0071e3]/10 border border-[#0071e3]/20 rounded-2xl p-4 shadow-xs">
+                              <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0071e3] dark:text-[#0a84ff] mb-1.5">
+                                <Sparkles size={13} />
+                                <span>Multimodal VLM Review</span>
+                              </div>
+                              <p className="text-xs text-[#1d1d1f] dark:text-slate-200 leading-relaxed whitespace-pre-wrap">
+                                {vlmReasoning}
+                              </p>
                             </div>
-                            <p className="text-xs text-[#1d1d1f] dark:text-slate-200 leading-relaxed whitespace-pre-wrap">
-                              {alert.details?.vlm_response || alert.analysis_data?.vlm_response || alert.analysis_data?.vlm_reasoning}
-                            </p>
-                          </div>
-                        )}
+                          );
+                        })()}
 
                         {/* Telemetry Dossier */}
                         <div className="bg-black/[0.03] dark:bg-white/[0.03] border border-black/[0.06] dark:border-white/[0.06] rounded-2xl p-3.5 text-xs space-y-1.5">
@@ -534,7 +579,8 @@ function AlertPanel({ alerts, participants, onViewIncident }) {
 
                             {/* Unclear / Obscured Frame Warning Banner */}
                             {(() => {
-                              const effStatus = statusOverrides[alert.event_id] || alert.status || 'PRELIMINARY';
+                              const override = statusOverrides[alert.event_id];
+                              const effStatus = (typeof override === 'object' ? override?.status : override) || alert.status || 'PRELIMINARY';
                               if (effStatus === 'NEEDS_REVIEW') {
                                 return (
                                   <div className="p-2.5 bg-[#af52de]/10 border border-[#af52de]/25 rounded-xl text-xs text-[#af52de] flex items-start gap-2">
@@ -581,7 +627,8 @@ function AlertPanel({ alerts, participants, onViewIncident }) {
                               </button>
                             </div>
                             {(() => {
-                              const effStatus = statusOverrides[alert.event_id] || alert.status || 'PRELIMINARY';
+                              const override = statusOverrides[alert.event_id];
+                              const effStatus = (typeof override === 'object' ? override?.status : override) || alert.status || 'PRELIMINARY';
                               if (effStatus === 'HUMAN_RESOLVED') {
                                 return (
                                   <div className="flex items-center justify-between gap-2 p-2 bg-[#0071e3]/10 border border-[#0071e3]/20 rounded-xl text-xs text-[#0071e3]">

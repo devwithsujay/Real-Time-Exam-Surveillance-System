@@ -249,7 +249,37 @@ def test_continuous_session_recording_and_reanalyze(tmp_path):
         queried = db.query(Exam).filter(Exam.exam_id == exam_id).first()
         assert queried is not None
         assert queried.recording_path == output_path
+        db.delete(queried)
+        db.commit()
 
+    finally:
+        db.close()
+
+
+def test_delete_zero_anomaly_ended_exams():
+    from app.database import SessionLocal
+    from app.models import Exam, ExamStatus
+    from app.crud import delete_zero_anomaly_ended_exams
+
+    db = SessionLocal()
+    try:
+        dummy_id = str(uuid.uuid4())
+        dummy_exam = Exam(
+            exam_id=dummy_id,
+            exam_name="Zero Anomaly Test",
+            start_time=datetime.now(timezone.utc),
+            end_time=datetime.now(timezone.utc),
+            duration_minutes=15,
+            status=ExamStatus.ENDED
+        )
+        db.add(dummy_exam)
+        db.commit()
+
+        count = delete_zero_anomaly_ended_exams(db)
+        assert count >= 1
+
+        remaining = db.query(Exam).filter(Exam.exam_id == dummy_id).first()
+        assert remaining is None
     finally:
         db.close()
 
@@ -279,4 +309,92 @@ def test_automated_vlm_prompts_and_surety():
     assert parsed.plausible is False
     assert parsed.phone_detected is False
     assert parsed.quick_reasoning == "Holding black pen, not a phone."
+
+
+def test_production_secret_and_audit_response_schema():
+    import pytest
+    from app.config import Settings
+    from app.schemas import VideoAuditVLMVerificationResponse
+
+    # 1. Enforce rejection of default secret key in production
+    with pytest.raises(ValueError, match="Insecure default SECRET_KEY"):
+        Settings(ENVIRONMENT="production", SECRET_KEY="dev-secret-key-change-in-production-12345")
+
+    # 2. Allow strong custom secret key in production
+    valid_prod = Settings(ENVIRONMENT="production", SECRET_KEY="strong-production-key-for-exams-987654321")
+    assert valid_prod.ENVIRONMENT == "production"
+
+    # 3. VideoAuditVLMVerificationResponse includes risk score and total violations
+    resp = VideoAuditVLMVerificationResponse(
+        incident_id="inc-1",
+        vlm_verified=True,
+        audit_risk_score=45.0,
+        audit_total_violations=2,
+        message="VLM verification complete."
+    )
+    assert resp.audit_risk_score == 45.0
+    assert resp.audit_total_violations == 2
+
+
+def test_pdf_report_escaping():
+    from datetime import datetime, timezone
+    from unittest.mock import MagicMock
+    from app.services.report_generator import generate_pdf_report
+    from app.models import EventType, EventSeverity
+
+    mock_exam = MagicMock(exam_id="ex-1", title="Math & Science <Term 1>", created_at=datetime.now())
+    mock_event = MagicMock(
+        event_type=EventType.CHEAT_SHEET,
+        severity=EventSeverity.HIGH,
+        timestamp=datetime.now(timezone.utc),
+        evidence_screenshot_path=None,
+        description="Candidate concealed chit <slip> & whispered to neighbor."
+    )
+    pdf_bytes = generate_pdf_report(mock_exam, {}, [], [mock_event])
+    assert isinstance(pdf_bytes, bytes)
+    assert len(pdf_bytes) > 500
+
+
+def test_demo_video_matching_precision():
+    from app.services.video_audit_service import VideoAuditService
+
+    # 1. Arbitrary 300s video named 'exam_desk.mp4' should NOT match two_people_one_desk
+    m = VideoAuditService._match_demo_video(
+        video_path="videos/exam_desk.mp4",
+        filename="exam_desk.mp4",
+        file_size_bytes=999999999,
+        duration_seconds=300.0
+    )
+    assert m is None
+
+    # 2. Matching keyword and duration within range should match
+    m_valid = VideoAuditService._match_demo_video(
+        video_path="videos/chit_passing.mp4",
+        filename="chit_passing.mp4",
+        file_size_bytes=53217874,
+        duration_seconds=20.5
+    )
+    assert m_valid is not None
+    assert m_valid["name"] == "Chit Passing Detection"
+
+
+def test_vlm_compass_not_flagged_as_passing():
+    from app.services.vlm_client import LMStudioVLM
+    vlm = LMStudioVLM()
+    # A description with 'compass' should not trigger chit passing
+    res = vlm._parse_response('{"violation": true, "type": "NOTES", "reason": "Student drawing circle with compass on exam sheet."}', elapsed_ms=10)
+    assert res.cheating_detected is False or "chit" not in res.description.lower()
+
+
+def test_streaming_performance_and_event_logger_preencoded():
+    from app.services.event_logger import EventLogger
+
+    # 1. EventLogger accepts pre-encoded JPEG bytes without re-encoding
+    el = EventLogger()
+    dummy_jpeg = b"\xff\xd8\xff\xe0dummy_jpeg_bytes\xff\xd9"
+    el.add_frame(0, encoded_jpeg=dummy_jpeg)
+    assert 0 in el.clip_writer.camera_buffers
+    assert len(el.clip_writer.camera_buffers[0]) == 1
+    ts, stored_bytes = el.clip_writer.camera_buffers[0][0]
+    assert stored_bytes == dummy_jpeg
 

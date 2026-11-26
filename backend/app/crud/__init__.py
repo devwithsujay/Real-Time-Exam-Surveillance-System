@@ -84,9 +84,27 @@ def delete_exam(db: Session, exam_id) -> bool:
     db_exam = get_exam(db, exam_id)
     if not db_exam:
         return False
+    from app.models import VideoAudit
+    db.query(VideoAudit).filter(VideoAudit.exam_id == str(exam_id)).update({VideoAudit.exam_id: None})
     db.delete(db_exam)
     db.commit()
     return True
+
+
+def delete_zero_anomaly_ended_exams(db: Session) -> int:
+    """Delete all concluded/ended exams that have zero recorded events/anomalies."""
+    from app.models import VideoAudit
+    zero_anomaly_ended = db.query(Exam).filter(
+        Exam.status == ExamStatus.ENDED,
+        ~Exam.events.any()
+    ).all()
+    count = 0
+    for exam in zero_anomaly_ended:
+        db.query(VideoAudit).filter(VideoAudit.exam_id == str(exam.exam_id)).update({VideoAudit.exam_id: None})
+        db.delete(exam)
+        count += 1
+    db.commit()
+    return count
 
 
 def start_exam(db: Session, exam_id) -> Optional[Exam]:
@@ -432,7 +450,7 @@ def get_exam_analytics(db: Session, exam_id) -> Dict[str, Any]:
     p_stats = db.query(
         func.count(Participant.participant_id).label("enrolled"),
         func.count(case((Participant.status == ParticipantStatus.CHECKED_IN, 1))).label("checked_in"),
-        func.count(case((Participant.current_track_id != None, 1))).label("active_tracks"),
+        func.count(case((Participant.current_track_id.is_not(None), 1))).label("active_tracks"),
         func.count(case((Participant.risk_score <= 30, 1))).label("risk_low"),
         func.count(case(((Participant.risk_score > 30) & (Participant.risk_score <= 70), 1))).label("risk_medium"),
         func.count(case((Participant.risk_score > 70, 1))).label("flagged")

@@ -1,5 +1,6 @@
 import os
 import json
+import html
 from io import BytesIO
 from datetime import datetime
 
@@ -101,7 +102,7 @@ def generate_video_audit_pdf(audit, incidents, base_dir: str) -> bytes:
             sev = getattr(inc.severity, "value", str(inc.severity))
             conf = f"{int(inc.confidence * 100)}%" if inc.confidence else "-"
             desc = (inc.description or "")[:45] + ("..." if len(inc.description or "") > 45 else "")
-            inc_rows.append([tc, str(inc.frame_index), ev_type, sev, conf, desc])
+            inc_rows.append([tc, str(inc.frame_index), ev_type, sev, conf, html.escape(desc)])
         elements.append(_styled_table(inc_rows, [20 * mm, 18 * mm, 45 * mm, 22 * mm, 20 * mm, 49 * mm]))
     else:
         elements.append(Paragraph("No behavioral infractions or unauthorized items were detected during this audit.", styles["Normal"]))
@@ -129,18 +130,23 @@ def generate_video_audit_pdf(audit, incidents, base_dir: str) -> bytes:
                 if getattr(inc, "vlm_verified", False) and getattr(inc, "vlm_analysis", None):
                     try:
                         vdata = json.loads(inc.vlm_analysis)
-                        v_desc = vdata.get("description", "")
+                        v_desc = html.escape(vdata.get("description", ""))
                         v_conf = int(vdata.get("confidence", 0) * 100)
-                        v_model = vdata.get("model", "VLM")
-                        vlm_clause = f"<br/><font color='#0071e3'><b>VLM AI Assessment ({v_model}):</b></font> {v_desc} <i>({v_conf}% confidence)</i>"
+                        v_model = html.escape(str(vdata.get("model", "VLM")))
+                        is_fp = vdata.get("verdict") == "FALSE_POSITIVE" or vdata.get("false_positive") is True
+                        if is_fp:
+                            vlm_clause = f"<br/><font color='#16a34a'><b>VLM Exoneration ({v_model}):</b></font> {v_desc} <i>(False positive dismissed)</i>"
+                        else:
+                            vlm_clause = f"<br/><font color='#0071e3'><b>VLM AI Assessment ({v_model}):</b></font> {v_desc} <i>({v_conf}% confidence)</i>"
                     except Exception:
                         pass
 
+                clean_inc_desc = html.escape(inc.description or "")
                 caption = Paragraph(
                     f"<b>TIMECODE {tc}</b> (Frame {inc.frame_index}) &nbsp;|&nbsp; "
                     f"<b>{getattr(inc.event_type, 'value', str(inc.event_type))}</b> &nbsp;|&nbsp; "
                     f"<font color='#{sev_col}'><b>{sev}</b></font> &nbsp;|&nbsp; "
-                    f"<i>{inc.description or ''}</i>{vlm_clause}",
+                    f"<i>{clean_inc_desc}</i>{vlm_clause}",
                     caption_style
                 )
                 elements.append(KeepTogether([img, Spacer(1, 1 * mm), caption, Spacer(1, 4 * mm)]))

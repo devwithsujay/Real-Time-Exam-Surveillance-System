@@ -2,11 +2,14 @@ import os
 from functools import lru_cache
 from typing import List
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field
+from pydantic import Field, model_validator
 
 _backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _project_root = os.path.dirname(_backend_dir)
 _env_file = os.path.join(_project_root, ".env")
+
+if "YOLO_CONFIG_DIR" not in os.environ:
+    os.environ["YOLO_CONFIG_DIR"] = os.path.join(_backend_dir, ".ultralytics")
 
 
 class Settings(BaseSettings):
@@ -49,7 +52,7 @@ class Settings(BaseSettings):
 
     # Model Paths
     YOLOV8_MODEL_PATH: str = os.path.join(_project_root, "models", "yolov8n.pt")
-    YOLOV8_CONFIDENCE_THRESHOLD: float = 0.5
+    YOLOV8_CONFIDENCE_THRESHOLD: float = 0.35  # 0.35 for reliable detection of seated/desk candidates
     YOLOV8_NMS_THRESHOLD: float = 0.45
 
     MOONDREAM_MODEL_PATH: str = os.path.join(_project_root, "models", "moondream")
@@ -127,6 +130,12 @@ class Settings(BaseSettings):
     # Rate limiting
     RATE_LIMIT_ENABLED: bool = True
     RATE_LIMIT_REQUESTS_PER_MINUTE: int = 100
+
+    @model_validator(mode="after")
+    def validate_production_secret(self):
+        if self.ENVIRONMENT.lower() == "production" and self.SECRET_KEY == "dev-secret-key-change-in-production-12345":
+            raise ValueError("Insecure default SECRET_KEY detected in production. Set SECRET_KEY in environment or .env.")
+        return self
 
 
 @lru_cache()

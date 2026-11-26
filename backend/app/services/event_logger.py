@@ -55,11 +55,22 @@ class VideoClipWriter:
         self.camera_buffers: Dict[int, deque] = {}
         self._lock = threading.Lock()
 
-    def add_frame(self, camera_id: int, frame: np.ndarray, timestamp: Optional[datetime] = None):
+    def add_frame(
+        self,
+        camera_id: int,
+        frame: Optional[np.ndarray] = None,
+        timestamp: Optional[datetime] = None,
+        encoded_jpeg: Optional[bytes] = None
+    ):
         """Add frame to circular buffer for camera as compressed JPEG byte buffer."""
-        ret, encoded = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
-        if not ret:
-            return
+        if encoded_jpeg is None:
+            if frame is None:
+                return
+            ret, encoded = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
+            if not ret:
+                return
+        else:
+            encoded = encoded_jpeg
         ts = timestamp or datetime.now()
         with self._lock:
             if camera_id not in self.camera_buffers:
@@ -247,9 +258,14 @@ class EventLogger:
         self.clip_writer = VideoClipWriter(settings.CLIPS_STORAGE_PATH)
         self.screenshot_capture = ScreenshotCapture(settings.SCREENSHOTS_STORAGE_PATH)
 
-    def add_frame(self, camera_id: int, frame: np.ndarray):
+    def add_frame(
+        self,
+        camera_id: int,
+        frame: Optional[np.ndarray] = None,
+        encoded_jpeg: Optional[bytes] = None
+    ):
         """Buffer a live frame into rolling evidence buffer."""
-        self.clip_writer.add_frame(camera_id, frame)
+        self.clip_writer.add_frame(camera_id, frame=frame, encoded_jpeg=encoded_jpeg)
 
     def log_event(
         self,

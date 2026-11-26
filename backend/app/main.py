@@ -27,7 +27,7 @@ import cv2
 import numpy as np
 
 from app.config import get_settings
-from app.database import init_db, get_db, engine
+from app.database import init_db, get_db, engine, SessionLocal
 from app.models import (
     Base, Exam, Participant, Event, ExamStatus, ParticipantStatus, EventType, EventSeverity,
     User, UserRole, PendingAction, ActionStatus, VideoAudit, VideoAuditIncident, VideoAuditStatus,
@@ -52,7 +52,7 @@ from app.services.video_audit_report import generate_video_audit_pdf
 from app.services.session_recorder import SessionVideoRecorder
 from app.crud import (
     utcnow,
-    create_exam, get_exam, get_exams, update_exam, start_exam, end_exam, delete_exam,
+    create_exam, get_exam, get_exams, update_exam, start_exam, end_exam, delete_exam, delete_zero_anomaly_ended_exams,
     create_participant, get_participant, get_participants_by_exam, get_participants_count,
     checkin_participant, checkout_participant, batch_checkin_participants, seed_exam_participants,
     create_event, get_events, get_events_count, get_event, review_event, update_event_status,
@@ -67,7 +67,7 @@ from app.services.event_logger import EventLogger, EventData, get_event_logger
 from app.services.report_generator import generate_pdf_report
 
 from app.services.mediapipe_analyzer import MediaPipeAnalyzer
-from app.services.anomaly_detector import AnomalyDetector, Alert, AlertType, AlertSeverity, MoondreamAnalysis as AnomalyMoondreamAnalysis
+from app.services.anomaly_detector import AnomalyDetector, Alert, AlertType, AlertSeverity, VLMAnalysis
 from app.services.vlm_client import (
     LMStudioVLM, get_vlm_client,
     build_unified_prompt, build_instant_surety_prompt, build_forensic_reanalysis_prompt, build_custom_query_prompt
@@ -104,6 +104,9 @@ pipeline_running = False
 pipeline_task: Optional[asyncio.Task] = None
 _latest_vlm_result = None
 _vlm_in_flight = False
+_vlm_lock: asyncio.Lock = asyncio.Lock()
+_vlm_event_queue: asyncio.Queue = asyncio.Queue()
+vlm_worker_task: Optional[asyncio.Task] = None
 _vlm_alert_times: Dict[int, float] = {}
 _track_face_counters: Dict[int, int] = {}
 _track_to_participant: Dict[int, str] = {}
@@ -116,7 +119,7 @@ def _resolve_participant_id(exam_id: UUID, track_id: int) -> Optional[str]:
     if track_id in _track_to_participant:
         return _track_to_participant[track_id]
 
-    db = next(get_db())
+    db = SessionLocal()
     try:
         # 1. Check if participant is already mapped to this track
         p = db.query(Participant).filter(
@@ -135,7 +138,7 @@ def _resolve_participant_id(exam_id: UUID, track_id: int) -> Optional[str]:
         # 2. Find first unassigned participant (registered or checked-in) to bind
         p = db.query(Participant).filter(
             Participant.exam_id == str(exam_id),
-            Participant.current_track_id == None
+            Participant.current_track_id.is_(None)
         ).first()
         if p:
             p.current_track_id = track_id
@@ -146,24 +149,27 @@ def _resolve_participant_id(exam_id: UUID, track_id: int) -> Optional[str]:
             _track_to_participant[track_id] = str(p.participant_id)
             return str(p.participant_id)
 
-        # 3. Create a candidate record if none exist
-        new_p = Participant(
-            participant_id=str(uuid.uuid4()),
-            exam_id=str(exam_id),
-            roll_number=f"TRK-{track_id:03d}",
-            name=f"Candidate #{track_id}",
-            seat_number=track_id,
-            assigned_camera_id=0,
-            status=ParticipantStatus.CHECKED_IN,
-            check_in_time=utcnow(),
-            current_track_id=track_id,
-            risk_score=0.0
-        )
-        db.add(new_p)
-        db.commit()
-        db.refresh(new_p)
-        _track_to_participant[track_id] = str(new_p.participant_id)
-        return str(new_p.participant_id)
+        # 3. Prevent tracking jitter from leaking zombie candidate records into the DB
+        # Only allow auto-creating a test record if the exam has zero registered participants
+        total_p = db.query(Participant).filter(Participant.exam_id == str(exam_id)).count()
+        if total_p == 0 and track_id <= 4:
+            new_p = Participant(
+                participant_id=str(uuid.uuid4()),
+                exam_id=str(exam_id),
+                roll_number=f"TRK-{track_id:03d}",
+                name=f"Candidate #{track_id}",
+                seat_number=track_id,
+                assigned_camera_id=0,
+                status=ParticipantStatus.CHECKED_IN,
+                check_in_time=utcnow(),
+                current_track_id=track_id,
+                risk_score=0.0
+            )
+            db.add(new_p)
+            db.commit()
+            db.refresh(new_p)
+            _track_to_participant[track_id] = str(new_p.participant_id)
+            return str(new_p.participant_id)
     except Exception as e:
         logger.debug(f"Failed to resolve participant for track {track_id}: {e}")
     finally:
@@ -253,7 +259,8 @@ class ConnectionManager:
                 del self.active_connections[exam_id]
         logger.info(f"WebSocket disconnected for exam {exam_id}")
 
-    async def broadcast(self, exam_id: str, message: dict):
+    async def broadcast_local(self, exam_id: str, message: dict):
+        """Direct local broadcast to connected WebSockets without Redis pub/sub."""
         if exam_id in self.active_connections:
             conns = self.active_connections[exam_id]
             dead = []
@@ -264,9 +271,13 @@ class ConnectionManager:
                     dead.append(ws)
             await asyncio.gather(*[_send(ws) for ws in conns])
             for ws in dead:
-                conns.remove(ws)
+                if ws in conns:
+                    conns.remove(ws)
             if not conns:
-                del self.active_connections[exam_id]
+                self.active_connections.pop(exam_id, None)
+
+    async def broadcast(self, exam_id: str, message: dict):
+        await self.broadcast_local(exam_id, message)
         # Bridge to Redis pub/sub for multi-instance fanout
         await publish(f"exam:{exam_id}", message)
 
@@ -281,9 +292,10 @@ class ConnectionManager:
                     dead.append(ws)
             await asyncio.gather(*[_send(ws) for ws in conns])
             for ws in dead:
-                conns.remove(ws)
+                if ws in conns:
+                    conns.remove(ws)
             if not conns:
-                del self.active_connections[exam_id]
+                self.active_connections.pop(exam_id, None)
 
 
 manager = ConnectionManager()
@@ -309,7 +321,7 @@ async def lifespan(app: FastAPI):
     logger.info("Database initialized")
 
     # Seed initial staff accounts if user table is empty
-    db_seed = next(get_db())
+    db_seed = SessionLocal()
     try:
         if db_seed.query(User).count() == 0:
             logger.info("No users found. Seeding default staff accounts...")
@@ -368,6 +380,12 @@ async def lifespan(app: FastAPI):
     vlm_instance = LMStudioVLM()
     await vlm_instance.initialize()
     vlm = vlm_instance
+    import app.services.vlm_client as vlm_mod
+    vlm_mod._vlm_client_singleton = vlm_instance
+
+    # Launch background automated VLM verification worker
+    global vlm_worker_task
+    vlm_worker_task = asyncio.create_task(_vlm_verification_worker())
     if getattr(settings, "VLM_CACHED_AVAILABILITY", False):
         asyncio.create_task(vlm.run_availability_monitor())
 
@@ -410,6 +428,9 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down...")
     await stop_pipeline()
 
+    if vlm_worker_task and not vlm_worker_task.done():
+        vlm_worker_task.cancel()
+
     if vlm:
         await vlm.shutdown()
 
@@ -442,32 +463,61 @@ except Exception:
     pass
 
 
+_redis_online: Optional[bool] = None
+_last_redis_check: float = 0.0
+
+
 @app.middleware("http")
 async def rate_limit_middleware(request, call_next):
+    global _redis_online, _last_redis_check
     if settings.RATE_LIMIT_ENABLED and request.url.path.startswith("/api"):
+        now = time.time()
+        # If Redis was recently unreachable, skip connection attempt to prevent 200ms lag per request
+        if _redis_online is False and (now - _last_redis_check < 60.0):
+            return await call_next(request)
+
         ip = request.client.host if request.client else "unknown"
         key = f"ratelimit:{ip}:{request.url.path}"
         try:
             r = get_async_redis()
             count = await r.incr(key)
+            _redis_online = True
+            _last_redis_check = now
             if count == 1:
                 await r.expire(key, 60)
             if count > settings.RATE_LIMIT_REQUESTS_PER_MINUTE:
                 return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
         except Exception:
-            pass  # fail open if Redis is down
+            _redis_online = False
+            _last_redis_check = now
     return await call_next(request)
 
 
 @app.get("/health")
 async def health_check():
+    global _redis_online, _last_redis_check
     db_ok = True
+    db = SessionLocal()
     try:
-        db = next(get_db())
         db.execute(func.count(Event.event_id))
-        db.close()
     except Exception:
         db_ok = False
+    finally:
+        db.close()
+
+    redis_ok = False
+    now = time.time()
+    if _redis_online is False and (now - _last_redis_check < 60.0):
+        redis_ok = False
+    else:
+        try:
+            r = get_async_redis()
+            await asyncio.wait_for(r.ping(), timeout=0.15)
+            _redis_online = True
+            redis_ok = True
+        except Exception:
+            _redis_online = False
+            _last_redis_check = now
 
     return {
         "status": "HEALTHY" if db_ok else "DEGRADED",
@@ -475,7 +525,7 @@ async def health_check():
         "version": settings.API_VERSION,
         "uptime_seconds": round(time.time() - _start_time, 1),
         "database": "CONNECTED" if db_ok else "DISCONNECTED",
-        "redis": "CONNECTED" if redis_available() else "DISCONNECTED",
+        "redis": "CONNECTED" if redis_ok else "DISCONNECTED",
         "gpu": "AVAILABLE" if settings.USE_GPU else "CPU_ONLY",
         "components": {
             "camera_manager": "READY" if camera_manager else "NOT_INITIALIZED",
@@ -987,6 +1037,17 @@ async def delete_exam_endpoint(
     return {"status": "SUCCESS", "message": f"Exam {exam_id} deleted successfully."}
 
 
+@app.delete("/api/exams-cleanup-zero-anomalies")
+async def cleanup_zero_anomaly_exams_endpoint(
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """Delete all concluded/ended exams that have zero recorded events/anomalies."""
+    deleted_count = delete_zero_anomaly_ended_exams(db)
+    logger.info(f"Admin {current_user.username} deleted {deleted_count} zero-anomaly ended exams.")
+    return {"status": "SUCCESS", "deleted_count": deleted_count}
+
+
 @app.post("/api/exams/{exam_id}/start", response_model=ExamStartResponse)
 async def start_exam_endpoint(
     exam_id: UUID,
@@ -1471,16 +1532,17 @@ async def rerun_event_analysis_endpoint(
         vlm_conf = 0.0
     else:
         global _vlm_in_flight
-        # Wait briefly (up to 1.5s) if a background frame inference is currently finishing
-        wait_start = time.time()
-        while _vlm_in_flight and (time.time() - wait_start < 1.5):
-            await asyncio.sleep(0.05)
-
+        try:
+            await asyncio.wait_for(_vlm_lock.acquire(), timeout=3.0)
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=503, detail="VLM inference engine busy with another analysis")
         _vlm_in_flight = True
         try:
             vlm_res = await vlm.analyze_image_file(event.evidence_screenshot_path, prompt=prompt)
         finally:
             _vlm_in_flight = False
+            if _vlm_lock.locked():
+                _vlm_lock.release()
 
         is_unclear_view = (
             vlm_res.visibility in ["obstructed", "unclear", "poor", "partial"] or
@@ -1794,11 +1856,18 @@ async def upload_video_for_audit(
 
     saved_video_path = os.path.join(data_dir, f"video{ext}")
     file_size = 0
+    max_upload_bytes = getattr(settings, "MAX_VIDEO_UPLOAD_BYTES", 2 * 1024 * 1024 * 1024)  # 2 GB limit
     try:
         with open(saved_video_path, "wb") as buffer:
             while chunk := await video_file.read(1024 * 1024):  # 1MB chunks
                 file_size += len(chunk)
+                if file_size > max_upload_bytes:
+                    raise ValueError(f"Uploaded video exceeds maximum allowed size ({max_upload_bytes // (1024 * 1024)} MB)")
                 buffer.write(chunk)
+    except ValueError as ve:
+        if os.path.exists(data_dir):
+            shutil.rmtree(data_dir, ignore_errors=True)
+        raise HTTPException(status_code=413, detail=str(ve))
     except Exception as e:
         if os.path.exists(data_dir):
             shutil.rmtree(data_dir, ignore_errors=True)
@@ -1871,7 +1940,7 @@ def stream_audit_video(
         raise HTTPException(status_code=404, detail="Video source not found")
 
     ext = os.path.splitext(audit.video_path)[1].lower()
-    content_type = "video/mp4" if ext == ".mp4" else "video/webm" if ext == ".webm" else "video/octet-stream"
+    content_type = "video/mp4" if ext in (".mp4", ".mov") else "video/webm" if ext in (".webm", ".mkv") else "video/octet-stream"
     return _stream_video_range(request, audit.video_path, content_type)
 
 
@@ -1998,7 +2067,7 @@ def delete_video_audit(
 
 @app.websocket("/ws/exam/{exam_id}")
 async def websocket_endpoint(websocket: WebSocket, exam_id: str, token: Optional[str] = Query(None)):
-    db = next(get_db())
+    db = SessionLocal()
     try:
         is_valid, user, reason = verify_ws_token(token, exam_id, db)
         if not is_valid:
@@ -2016,16 +2085,17 @@ async def websocket_endpoint(websocket: WebSocket, exam_id: str, token: Optional
         manager.disconnect(websocket, exam_id)
 
 
-async def broadcast_alert(exam_id: str, alert: Alert):
+async def broadcast_alert(exam_id: str, alert: Alert, event_id: str = ""):
     message = {
         "type": WSMessageType.ALERT,
         "payload": WSAlertPayload(
-            event_id="",
+            event_id=event_id,
             participant_id=alert.participant_id or "",
             track_id=alert.track_id,
             camera_id=alert.camera_id,
             event_type=EventType(alert.alert_type.value),
             severity=EventSeverity(alert.severity.value),
+            status=AnomalyStatus.PRELIMINARY,
             timestamp=datetime.fromtimestamp(alert.timestamp),
             description=alert.description,
             confidence=alert.confidence,
@@ -2043,6 +2113,12 @@ async def broadcast_event(exam_id: str, event):
         return
     ev_status = getattr(event, 'status', AnomalyStatus.PRELIMINARY)
     status_val = ev_status.value if hasattr(ev_status, 'value') else (ev_status or "PRELIMINARY")
+    a_data = {}
+    if event.analysis_data:
+        try:
+            a_data = json.loads(event.analysis_data) if isinstance(event.analysis_data, str) else dict(event.analysis_data)
+        except Exception:
+            a_data = {}
     message = {
         "type": "event",
         "payload": {
@@ -2055,7 +2131,7 @@ async def broadcast_event(exam_id: str, event):
             "timestamp": event.timestamp.isoformat() if hasattr(event.timestamp, 'isoformat') else str(event.timestamp),
             "description": event.description,
             "confidence": event.confidence or 0,
-            "analysis_data": event.analysis_data or {},
+            "analysis_data": a_data,
             "evidence_clip_path": event.evidence_clip_path or None,
             "evidence_screenshot_path": event.evidence_screenshot_path or None,
             "participant_id": event.participant_id or "",
@@ -2097,21 +2173,71 @@ def check_image_clarity(image_path: str) -> dict:
         return {"is_unclear": True, "reason": f"Clarity analysis error: {e}", "blur_score": 0.0, "brightness": 0.0}
 
 
+async def queue_vlm_verification(exam_id: str, event_id: str, screenshot_path: Optional[str], event_type_val: str, description: Optional[str] = ""):
+    """Queue an event for guaranteed sequential AI verification without dropping."""
+    try:
+        await _vlm_event_queue.put({
+            "exam_id": exam_id,
+            "event_id": event_id,
+            "screenshot_path": screenshot_path,
+            "event_type_val": event_type_val,
+            "description": description or ""
+        })
+        logger.info(f"Queued event {event_id} for VLM verification (queue depth: {_vlm_event_queue.qsize()})")
+    except Exception as q_err:
+        logger.warning(f"Failed to queue VLM verification for {event_id}: {q_err}")
+
+
+async def _vlm_verification_worker():
+    """Continuous background worker that verifies preliminary events sequentially with VLM."""
+    logger.info("VLM Verification Worker started")
+    while True:
+        try:
+            task_data = None
+            try:
+                task_data = await asyncio.wait_for(_vlm_event_queue.get(), timeout=2.0)
+            except asyncio.TimeoutError:
+                task_data = None
+
+            if task_data:
+                exam_id = task_data["exam_id"]
+                event_id = task_data["event_id"]
+                screenshot_path = task_data["screenshot_path"]
+                event_type_val = task_data["event_type_val"]
+                description = task_data["description"]
+
+                await _auto_vlm_verify_event(
+                    exam_id=exam_id,
+                    event_id=event_id,
+                    screenshot_path=screenshot_path,
+                    event_type_val=event_type_val,
+                    description=description
+                )
+                _vlm_event_queue.task_done()
+            else:
+                # When queue is empty, sweep any unverified preliminary events from the DB
+                await sweep_pending_preliminary_events()
+
+        except asyncio.CancelledError:
+            logger.info("VLM Verification Worker stopped")
+            break
+        except Exception as e:
+            logger.error(f"VLM Verification Worker error: {e}", exc_info=True)
+            await asyncio.sleep(2.0)
+
+
 async def _auto_vlm_verify_event(exam_id: str, event_id: str, screenshot_path: Optional[str], event_type_val: str, description: Optional[str] = ""):
     """
     Automatic background single-pass VLM verification on preliminary event screenshot.
     Uses multi-provider VLM (LM Studio / Ollama) with the unified single-prompt architecture.
-    Guaranteed strictly non-blocking and single-flight: if VLM is busy, safely skips to preserve 30 FPS live performance.
     """
     global _vlm_in_flight
-    if _vlm_in_flight:
-        return
 
     # Early bailout: if event is already resolved or marked, do not check again
-    db = next(get_db())
+    db = SessionLocal()
     try:
         current_ev = get_event(db, event_id)
-        if not current_ev or current_ev.status != AnomalyStatus.PRELIMINARY:
+        if not current_ev or (current_ev.status != AnomalyStatus.PRELIMINARY and getattr(current_ev.status, 'value', None) != 'PRELIMINARY'):
             return
     finally:
         db.close()
@@ -2119,7 +2245,7 @@ async def _auto_vlm_verify_event(exam_id: str, event_id: str, screenshot_path: O
     if not screenshot_path or not os.path.isfile(screenshot_path):
         new_status = AnomalyStatus.NEEDS_REVIEW
         reasoning = "Needs Human Review: No keyframe image recorded — visual AI inspection unavailable."
-        db = next(get_db())
+        db = SessionLocal()
         try:
             ev = get_event(db, event_id)
             if ev and (ev.status == AnomalyStatus.PRELIMINARY or getattr(ev.status, 'value', None) == "PRELIMINARY"):
@@ -2148,10 +2274,10 @@ async def _auto_vlm_verify_event(exam_id: str, event_id: str, screenshot_path: O
     if clarity["is_unclear"]:
         new_status = AnomalyStatus.NEEDS_REVIEW
         reasoning = f"Needs Human Review: {clarity['reason']} — AI vision obscured."
-        db = next(get_db())
+        db = SessionLocal()
         try:
             ev = get_event(db, event_id)
-            if ev and ev.status == AnomalyStatus.PRELIMINARY:
+            if ev and (ev.status == AnomalyStatus.PRELIMINARY or getattr(ev.status, 'value', None) == "PRELIMINARY"):
                 ev.status = new_status
                 data = {}
                 try:
@@ -2173,54 +2299,86 @@ async def _auto_vlm_verify_event(exam_id: str, event_id: str, screenshot_path: O
             db.close()
         return
 
-    vlm = get_vlm_client()
-    if not vlm.enabled:
+    vlm_client = get_vlm_client()
+    if not vlm_client.enabled:
+        new_status = AnomalyStatus.NEEDS_REVIEW
+        reasoning = "Needs Human Review: Automated Vision AI model service is disabled or offline."
+        db = SessionLocal()
+        try:
+            ev = get_event(db, event_id)
+            if ev and (ev.status == AnomalyStatus.PRELIMINARY or getattr(ev.status, 'value', None) == "PRELIMINARY"):
+                ev.status = new_status
+                data = {}
+                try:
+                    if ev.analysis_data:
+                        data = json.loads(ev.analysis_data) if isinstance(ev.analysis_data, str) else dict(ev.analysis_data)
+                except Exception:
+                    data = {}
+                data["vlm_reasoning"] = reasoning
+                data["vlm_confidence"] = 0.0
+                data["vlm_status"] = new_status.value
+                data["vlm_verified_at"] = datetime.now(timezone.utc).isoformat()
+                ev.analysis_data = json.dumps(data)
+                db.commit()
+                db.refresh(ev)
+                await broadcast_event(exam_id, ev)
+                logger.info(f"Auto-resolved preliminary event {event_id} to NEEDS_REVIEW (VLM disabled)")
+        finally:
+            db.close()
         return
 
-    if _vlm_in_flight:
+    # Acquire lock with timeout so background tasks do not collide on VLM
+    try:
+        await asyncio.wait_for(_vlm_lock.acquire(), timeout=4.0)
+    except asyncio.TimeoutError:
+        logger.warning(f"VLM lock acquisition timeout for event {event_id}")
         return
+
     _vlm_in_flight = True
 
     try:
         # Step 2: Single-pass verification prompt (matching Video Audit proven architecture)
         prompt = build_unified_prompt(candidate_category=event_type_val, description=description)
-        vlm_res = await vlm.analyze_image_file(screenshot_path, prompt=prompt)
+        vlm_res = await vlm_client.analyze_image_file(screenshot_path, prompt=prompt)
 
         if not vlm_res.raw_response and vlm_res.inference_time_ms == 0:
-            return
-
-        is_unclear_view = (
-            vlm_res.visibility in ["obstructed", "unclear", "poor", "partial"] or
-            vlm_res.verdict == "INCONCLUSIVE" or
-            ("unclear" in (vlm_res.quick_reasoning or "").lower()) or
-            ("cannot determine" in (vlm_res.quick_reasoning or "").lower())
-        )
-
-        is_confirmed = (
-            vlm_res.phone_detected or
-            vlm_res.cheating_detected or
-            vlm_res.peeking_detected or
-            vlm_res.earbud_detected or
-            vlm_res.talking_detected or
-            vlm_res.verdict == "CONFIRMED_VIOLATION" or
-            (vlm_res.plausible is True and vlm_res.confidence >= 0.70)
-        )
-
-        # Needs human review ONLY if view is unclear/occluded and no obvious violation is present
-        if is_unclear_view and not is_confirmed:
+            logger.warning(f"VLM returned empty response for event {event_id}. Marking as NEEDS_REVIEW.")
             new_status = AnomalyStatus.NEEDS_REVIEW
-            reasoning = f"Needs Human Review: Camera view is occluded or ambiguous ({vlm_res.quick_reasoning or 'AI unable to observe candidate'})."
-        elif is_confirmed:
-            new_status = AnomalyStatus.AI_CONFIRMED
-            reasoning = vlm_res.description or vlm_res.quick_reasoning or "AI confirmed suspicious indicators in surveillance keyframe."
+            reasoning = "Needs Human Review: Automated AI inspection timed out or model was unreachable."
+            vlm_res.confidence = 0.0
         else:
-            new_status = AnomalyStatus.AI_CLEARED
-            reasoning = vlm_res.description or vlm_res.quick_reasoning or "AI cleared: Normal candidate behavior observed in clear frame."
+            is_unclear_view = (
+                vlm_res.visibility in ["obstructed", "unclear", "poor", "partial"] or
+                vlm_res.verdict == "INCONCLUSIVE" or
+                ("unclear" in (vlm_res.quick_reasoning or "").lower()) or
+                ("cannot determine" in (vlm_res.quick_reasoning or "").lower())
+            )
 
-        db = next(get_db())
+            is_confirmed = (
+                vlm_res.phone_detected or
+                vlm_res.cheating_detected or
+                vlm_res.peeking_detected or
+                vlm_res.earbud_detected or
+                vlm_res.talking_detected or
+                getattr(vlm_res, "seat_violation_detected", False) or
+                vlm_res.verdict == "CONFIRMED_VIOLATION" or
+                (vlm_res.plausible is True and vlm_res.confidence >= 0.70)
+            )
+
+            if is_unclear_view and not is_confirmed:
+                new_status = AnomalyStatus.NEEDS_REVIEW
+                reasoning = f"Needs Human Review: Camera view is occluded or ambiguous ({vlm_res.quick_reasoning or 'AI unable to observe candidate'})."
+            elif is_confirmed:
+                new_status = AnomalyStatus.AI_CONFIRMED
+                reasoning = vlm_res.description or vlm_res.quick_reasoning or "AI confirmed suspicious indicators in surveillance keyframe."
+            else:
+                new_status = AnomalyStatus.AI_CLEARED
+                reasoning = vlm_res.description or vlm_res.quick_reasoning or "AI cleared: Normal candidate behavior observed in clear frame."
+
+        db = SessionLocal()
         try:
             ev = get_event(db, event_id)
-            if ev and ev.status == AnomalyStatus.PRELIMINARY:
+            if ev and (ev.status == AnomalyStatus.PRELIMINARY or getattr(ev.status, 'value', None) == "PRELIMINARY"):
                 ev.status = new_status
                 data = {}
                 try:
@@ -2244,11 +2402,36 @@ async def _auto_vlm_verify_event(exam_id: str, event_id: str, screenshot_path: O
 
     except Exception as exc:
         logger.warning(f"Auto-VLM background verification failed for event {event_id}: {exc}")
+        # Resolve to NEEDS_REVIEW so broken/failing events do not get stuck in an infinite sweep loop
+        db_err = SessionLocal()
+        try:
+            ev = get_event(db_err, event_id)
+            if ev and (ev.status == AnomalyStatus.PRELIMINARY or getattr(ev.status, 'value', None) == "PRELIMINARY"):
+                ev.status = AnomalyStatus.NEEDS_REVIEW
+                data = {}
+                try:
+                    if ev.analysis_data:
+                        data = json.loads(ev.analysis_data) if isinstance(ev.analysis_data, str) else dict(ev.analysis_data)
+                except Exception:
+                    data = {}
+                data["vlm_reasoning"] = f"Needs Human Review: Automated AI inspection encountered an error ({exc})."
+                data["vlm_status"] = AnomalyStatus.NEEDS_REVIEW.value
+                data["vlm_verified_at"] = datetime.now(timezone.utc).isoformat()
+                ev.analysis_data = json.dumps(data)
+                db_err.commit()
+                db_err.refresh(ev)
+                await broadcast_event(exam_id, ev)
+        except Exception as inner_err:
+            logger.debug(f"Failed to record error status for event {event_id}: {inner_err}")
+        finally:
+            db_err.close()
     finally:
         _vlm_in_flight = False
+        if _vlm_lock.locked():
+            _vlm_lock.release()
 
 
-async def _log_and_broadcast(exam_id: str, event_data, frame, overlays):
+async def _log_and_broadcast(exam_id: str, event_data: EventData, frame: Optional[np.ndarray], overlays: Optional[List[Dict]] = None, alert_obj: Optional[Alert] = None):
     if not event_logger:
         return
     el = event_logger
@@ -2256,30 +2439,33 @@ async def _log_and_broadcast(exam_id: str, event_data, frame, overlays):
     try:
         event = await loop.run_in_executor(None, lambda: el.log_event(event_data, frame, overlays=overlays))
         if event:
+            # 1. Broadcast the alert containing the newly generated event_id
+            if alert_obj:
+                await broadcast_alert(exam_id, alert_obj, event_id=str(event.event_id))
+            # 2. Broadcast the event
             await broadcast_event(exam_id, event)
-            # Only trigger asynchronous automated VLM verification if VLM is idle
-            if vlm and getattr(vlm, "enabled", False) and not _vlm_in_flight:
-                ev_type_str = event.event_type.value if hasattr(event.event_type, 'value') else str(event.event_type)
-                asyncio.create_task(_auto_vlm_verify_event(exam_id, str(event.event_id), event.evidence_screenshot_path, ev_type_str, event.description))
+            # 3. Queue for guaranteed automated VLM verification
+            ev_type_str = event.event_type.value if hasattr(event.event_type, 'value') else str(event.event_type)
+            await queue_vlm_verification(exam_id, str(event.event_id), event.evidence_screenshot_path, ev_type_str, event.description)
     except Exception as e:
         logger.error(f"Event log/broadcast error: {e}")
 
 
 async def sweep_pending_preliminary_events(exam_id: Optional[str] = None):
     """
-    Background task that sweeps existing events in PRELIMINARY status sequentially
-    only when VLM is idle, ensuring zero GPU saturation.
+    Background task that sweeps existing events in PRELIMINARY status sequentially.
     """
-    if _vlm_in_flight:
+    global _vlm_in_flight
+    if _vlm_in_flight or _vlm_lock.locked():
         return
-    db = next(get_db())
+    db = SessionLocal()
     try:
         query = db.query(Event).filter(Event.status == AnomalyStatus.PRELIMINARY)
         if exam_id:
             query = query.filter(Event.exam_id == exam_id)
         pending_events = query.order_by(Event.timestamp.desc()).limit(5).all()
         for ev in pending_events:
-            if _vlm_in_flight:
+            if _vlm_in_flight or _vlm_lock.locked():
                 break
             ev_type_str = ev.event_type.value if hasattr(ev.event_type, 'value') else str(ev.event_type)
             await _auto_vlm_verify_event(
@@ -2333,7 +2519,7 @@ async def get_cached_exam_analytics(exam_id, db: Optional[Session] = None) -> Di
     if db is not None:
         stats = get_exam_analytics(db, exam_id_str)
     else:
-        session = next(get_db())
+        session = SessionLocal()
         try:
             stats = get_exam_analytics(session, exam_id_str)
         finally:
@@ -2384,6 +2570,7 @@ async def run_global_display_broadcaster():
     target_interval = 1.0 / 30.0
     last_frame_number = -1
     last_meta_time = 0.0
+    preview_detect_counter = 0
 
     while True:
         try:
@@ -2401,12 +2588,6 @@ async def run_global_display_broadcaster():
                 last_frame_number = frame_data.frame_number
                 raw_frame = frame_data.frame
 
-                if pipeline_running:
-                    if event_logger:
-                        event_logger.add_frame(0, raw_frame)
-                    if session_recorder:
-                        session_recorder.add_frame(raw_frame)
-
                 # Crisp HD preview frame sizing for ultra-fast GPU canvas blit
                 h, w = raw_frame.shape[:2]
                 if w > 1280:
@@ -2414,10 +2595,35 @@ async def run_global_display_broadcaster():
                 else:
                     disp_frame = raw_frame
 
-                # Direct C++ encode: OPTIMIZE=0 disables slow multi-pass Huffman for < 0.8ms encode time
-                jpeg_bytes = cv2.imencode(
-                    '.jpg', disp_frame, [cv2.IMWRITE_JPEG_QUALITY, 72, cv2.IMWRITE_JPEG_OPTIMIZE, 0]
-                )[1].tobytes()
+                # Offload single-pass JPEG encode to thread executor to keep async event loop completely unblocked
+                loop = asyncio.get_running_loop()
+                jpeg_bytes = await loop.run_in_executor(
+                    None,
+                    lambda: cv2.imencode(
+                        '.jpg', disp_frame, [cv2.IMWRITE_JPEG_QUALITY, 68, cv2.IMWRITE_JPEG_OPTIMIZE, 0]
+                    )[1].tobytes()
+                )
+
+                if pipeline_running:
+                    if event_logger:
+                        event_logger.add_frame(0, encoded_jpeg=jpeg_bytes)
+                    if session_recorder:
+                        session_recorder.add_frame(raw_frame)
+                elif detection_engine:
+                    # Periodic lightweight detection for preview / unstarted session (~3.5 Hz)
+                    preview_detect_counter += 1
+                    if preview_detect_counter >= 8:
+                        preview_detect_counter = 0
+                        try:
+                            res_preview = await loop.run_in_executor(None, detection_engine.detect, raw_frame)
+                            p_tracks = [d for d in res_preview.detections if d.class_name == "person"]
+                            for i, d in enumerate(p_tracks):
+                                if d.track_id is None:
+                                    d.track_id = i + 1
+                            with _tracks_lock:
+                                latest_analyzed_tracks = _serialize_tracks(p_tracks)
+                        except Exception as e:
+                            logger.debug(f"Preview detection notice: {e}")
 
                 now = time.time()
                 with _tracks_lock:
@@ -2425,16 +2631,18 @@ async def run_global_display_broadcaster():
 
                 for room_id in active_rooms:
                     await manager.broadcast_bytes(room_id, jpeg_bytes)
-                    is_active_exam = (pipeline_running and str(current_exam_id) == room_id)
-                    # Only send frame_meta when tracks are present, or at 1Hz heartbeat to eliminate network spam
-                    if is_active_exam and (len(tracks_copy) > 0 or (now - last_meta_time >= 1.0)):
-                        last_meta_time = now
-                        await manager.broadcast(room_id, {
-                            "type": "frame_meta",
-                            "camera_id": 0,
-                            "tracks": tracks_copy,
-                            "timestamp": datetime.now(timezone.utc).isoformat()
-                        })
+
+                # Send frame_meta at 10Hz using fast local broadcast to all connected active rooms
+                if now - last_meta_time >= 0.1:
+                    last_meta_time = now
+                    meta_payload = {
+                        "type": "frame_meta",
+                        "camera_id": 0,
+                        "tracks": tracks_copy,
+                        "timestamp": datetime.now(timezone.utc).isoformat()
+                    }
+                    for room_id in active_rooms:
+                        await manager.broadcast_local(room_id, meta_payload)
 
             elapsed = time.perf_counter() - start
             sleep_dur = max(0.001, target_interval - elapsed)
@@ -2457,9 +2665,13 @@ async def run_display_loop(exam_id: UUID):
 
 async def _run_vlm(frame: np.ndarray):
     global _latest_vlm_result, _vlm_in_flight
-    if not vlm:
+    if not vlm or _vlm_lock.locked():
         return
     vlm_client = vlm
+    try:
+        await asyncio.wait_for(_vlm_lock.acquire(), timeout=0.1)
+    except asyncio.TimeoutError:
+        return
     _vlm_in_flight = True
     try:
         # Scale to optimal VLM vision token resolution (max 512px) for ultra-fast inference
@@ -2487,6 +2699,8 @@ async def _run_vlm(frame: np.ndarray):
             logger.warning(f"VLM inference error: {e}")
     finally:
         _vlm_in_flight = False
+        if _vlm_lock.locked():
+            _vlm_lock.release()
 
 
 async def run_analysis_loop(exam_id: UUID):
@@ -2509,22 +2723,30 @@ async def run_analysis_loop(exam_id: UUID):
 
     try:
         loop = asyncio.get_event_loop()
+        last_analyzed_frame_number = -1
         while pipeline_running and current_exam_id == exam_id:
             frame_data = cm.get_display_frame()
-            if frame_data is None:
+            if frame_data is None or frame_data.frame_number == last_analyzed_frame_number:
                 await asyncio.sleep(0.01)
                 continue
 
+            last_analyzed_frame_number = frame_data.frame_number
             frame = frame_data.frame
             frame_number = frame_data.frame_number
 
             process_counter += 1
             if process_counter < settings.FRAME_SKIP_RATIO:
+                await asyncio.sleep(0.005)
                 continue
             process_counter = 0
 
             result = await loop.run_in_executor(None, de.track, frame, frame_number)
-            tracks = [d for d in result.detections if d.class_name == "person" and d.track_id is not None]
+            tracks = []
+            for i, d in enumerate(result.detections):
+                if d.class_name == "person":
+                    if d.track_id is None:
+                        d.track_id = i + 1
+                    tracks.append(d)
             phone_detections = [d for d in result.detections if d.class_name == "cell phone"]
             with _tracks_lock:
                 latest_analyzed_tracks = _serialize_tracks(tracks)
@@ -2532,11 +2754,11 @@ async def run_analysis_loop(exam_id: UUID):
             # VLM inference: send high-res cropped person region if available, else full frame
             vlm_counter += 1
             if getattr(settings, "VLM_CACHED_AVAILABILITY", False):
-                vlm_ready = bool(vlm and vlm.cached_available and not _vlm_in_flight)
+                vlm_ready = bool(vlm and vlm.cached_available and not _vlm_in_flight and not _vlm_lock.locked() and _vlm_event_queue.empty())
             else:
-                vlm_ready = bool(vlm and await vlm.is_available() and not _vlm_in_flight)
+                vlm_ready = bool(vlm and await vlm.is_available() and not _vlm_in_flight and not _vlm_lock.locked() and _vlm_event_queue.empty())
 
-            if vlm_counter >= 15 and vlm_ready:
+            if vlm_counter >= 45 and vlm_ready:
                 vlm_counter = 0
                 vlm_frame = frame
                 if tracks:
@@ -2631,11 +2853,10 @@ async def run_analysis_loop(exam_id: UUID):
                     overlays = [{'type': 'bbox', 'bbox': track.bbox, 'color': (0, 0, 255)}]
                     if phone_det is not None:
                         overlays.append({'type': 'bbox', 'bbox': phone_det.bbox, 'color': (0, 0, 255)})
-                    asyncio.create_task(_log_and_broadcast(str(exam_id), event_data, frame, overlays))
-                    await broadcast_alert(str(exam_id), phone_alert)
+                    asyncio.create_task(_log_and_broadcast(str(exam_id), event_data, frame, overlays, alert_obj=phone_alert))
                     continue
 
-                md_analysis = None
+                vlm_analysis = None
                 if _latest_vlm_result:
                     indicators = []
                     if _latest_vlm_result.phone_detected:
@@ -2648,7 +2869,7 @@ async def run_analysis_loop(exam_id: UUID):
                         indicators.append({"type": "EARBUDS", "description": _latest_vlm_result.description})
                     if getattr(_latest_vlm_result, "peeking_detected", False):
                         indicators.append({"type": "PEEKING_NEIGHBOR_PAPER", "description": _latest_vlm_result.description})
-                    md_analysis = AnomalyMoondreamAnalysis(
+                    vlm_analysis = VLMAnalysis(
                         suspicious_indicators=indicators,
                         confidence=_latest_vlm_result.confidence,
                         detected_objects=_latest_vlm_result.detected_objects or [],
@@ -2659,7 +2880,7 @@ async def run_analysis_loop(exam_id: UUID):
                 alerts = await loop.run_in_executor(None, lambda: ad.analyze(
                     track_id=tid,
                     face_analysis=face_analysis,
-                    moondream_analysis=md_analysis,
+                    vlm_analysis=vlm_analysis,
                     audio_level_db=audio_level_service.get_level_db(),
                     person_bbox=track.bbox,
                     frame_number=frame_number,
@@ -2691,8 +2912,7 @@ async def run_analysis_loop(exam_id: UUID):
                             c_neigh = ((n_bbox[0] + n_bbox[2]) // 2, (n_bbox[1] + n_bbox[3]) // 3)
                             overlays.append({'type': 'bbox', 'bbox': n_bbox, 'color': (0, 165, 255)})
                             overlays.append({'type': 'arrow', 'start': c_self, 'end': c_neigh, 'color': (0, 0, 255)})
-                    asyncio.create_task(_log_and_broadcast(str(exam_id), event_data, frame, overlays))
-                    await broadcast_alert(str(exam_id), alert)
+                    asyncio.create_task(_log_and_broadcast(str(exam_id), event_data, frame, overlays, alert_obj=alert))
 
             analytics_counter += 1
             if analytics_counter >= 100:

@@ -13,11 +13,14 @@ settings = get_settings()
 
 
 @dataclass
-class MoondreamAnalysis:
+class VLMAnalysis:
     suspicious_indicators: List[Any] = field(default_factory=list)
     confidence: float = 0.0
     activity: str = ""
     detected_objects: List[str] = field(default_factory=list)
+
+
+MoondreamAnalysis = VLMAnalysis  # backward compatibility alias
 
 
 def _indicator_matches(ind: Any, target_types: List[str]) -> bool:
@@ -119,12 +122,13 @@ class AnomalyDetector:
     def analyze(
         self,
         track_id: int,
-        face_analysis: Optional[FaceAnalysis],
-        moondream_analysis: Optional[MoondreamAnalysis],
+        face_analysis: Optional[FaceAnalysis] = None,
+        moondream_analysis: Optional[VLMAnalysis] = None,
         audio_level_db: Optional[float] = None,
         person_bbox: Optional[List[int]] = None,
         frame_number: int = 0,
-        other_tracks: Optional[Dict[int, List[int]]] = None
+        other_tracks: Optional[Dict[int, List[int]]] = None,
+        vlm_analysis: Optional[VLMAnalysis] = None
     ) -> List[Alert]:
         """
         Run all anomaly detection rules and return alerts.
@@ -132,15 +136,17 @@ class AnomalyDetector:
         Args:
             track_id: Unique track identifier
             face_analysis: MediaPipe face analysis results
-            moondream_analysis: VLM behavior analysis
+            moondream_analysis: VLM behavior analysis (legacy param)
             audio_level_db: Current audio level in dB
             person_bbox: Person bounding box
             frame_number: Current frame number
             other_tracks: Mapping of other track IDs to their bounding boxes for spatial correlation
+            vlm_analysis: Generic VLM behavior analysis
 
         Returns:
             List of generated alerts
         """
+        moondream_analysis = vlm_analysis if vlm_analysis is not None else moondream_analysis
         alerts = []
         current_time = time.time()
 

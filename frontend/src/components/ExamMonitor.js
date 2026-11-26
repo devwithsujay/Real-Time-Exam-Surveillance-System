@@ -3,7 +3,7 @@ import {
   Maximize, Minimize, Camera, Eye, EyeOff, Radio,
   ChevronDown, Check, Sparkles, RefreshCw, Pin, Settings2,
   Grid3X3, Users, Volume2, AlertTriangle, X,
-  CheckCircle2, Clock, Video, Download
+  CheckCircle2, Clock, Video, Download, Trash2
 } from 'lucide-react';
 import api from '../services/api';
 
@@ -32,7 +32,7 @@ function calculateDuration(startIso, endIso) {
   }
 }
 
-function ExamMonitor({ exam, participants, ws, connected, registerFrameHandler, onExamUpdate, onNavigateTab }) {
+function ExamMonitor({ exam, participants, ws, connected, registerFrameHandler, onExamUpdate, onNavigateTab, isAdmin, onDeleteExam }) {
   const [expandedFeed, setExpandedFeed] = useState(null);
   const [cameras, setCameras] = useState([]);
   const [activeSource, setActiveSource] = useState('0');
@@ -124,6 +124,7 @@ function ExamMonitor({ exam, participants, ws, connected, registerFrameHandler, 
   // Direct DOM Refs for Zero-Jitter High-Frequency Rendering
   const fpsDisplayRef = useRef(null);
   const subFpsDisplayRef = useRef(null);
+  const inViewDisplayRef = useRef(null);
   const lastInViewRef = useRef(-1);
   const lastThreatRef = useRef(null);
 
@@ -135,6 +136,7 @@ function ExamMonitor({ exam, participants, ws, connected, registerFrameHandler, 
 
     let pendingBitmap = null;
     let isDecoding = false;
+    let queuedBuffer = null;
     let cachedCanvas = null;
     let cachedCtx = null;
     let cachedOverlay = null;
@@ -209,6 +211,9 @@ function ExamMonitor({ exam, participants, ws, connected, registerFrameHandler, 
             lastInViewRef.current = 0;
             setInViewCount(0);
           }
+          if (inViewDisplayRef.current) {
+            inViewDisplayRef.current.textContent = '0 In View';
+          }
           if (lastThreatRef.current !== false) {
             lastThreatRef.current = false;
             setHasActiveThreat(false);
@@ -218,6 +223,9 @@ function ExamMonitor({ exam, participants, ws, connected, registerFrameHandler, 
           if (lastInViewRef.current !== tracksToRender.length) {
             lastInViewRef.current = tracksToRender.length;
             setInViewCount(tracksToRender.length);
+          }
+          if (inViewDisplayRef.current) {
+            inViewDisplayRef.current.textContent = `${tracksToRender.length} In View`;
           }
           const threatDetected = tracksToRender.some(t => Boolean(t.flagged || t.suspicious));
           if (lastThreatRef.current !== threatDetected) {
@@ -236,18 +244,32 @@ function ExamMonitor({ exam, participants, ws, connected, registerFrameHandler, 
 
     rafId = requestAnimationFrame(renderLoop);
 
+    const decodeNextFrame = () => {
+      if (!queuedBuffer || isDecoding) return;
+      const dataToDecode = queuedBuffer;
+      queuedBuffer = null;
+      isDecoding = true;
+
+      const blob = new Blob([dataToDecode], { type: 'image/jpeg' });
+      createImageBitmap(blob, { premultiplyAlpha: 'none' })
+        .then((bmp) => {
+          if (pendingBitmap) pendingBitmap.close();
+          pendingBitmap = bmp;
+        })
+        .catch(() => {})
+        .finally(() => {
+          isDecoding = false;
+          if (queuedBuffer) {
+            decodeNextFrame();
+          }
+        });
+    };
+
     const handleMessage = (payload) => {
       if (payload.binary && payload.data) {
-        // Fast-path decode: drop frame if async decoder is busy so frames never queue up or lag behind real life
+        queuedBuffer = payload.data;
         if (!isDecoding) {
-          isDecoding = true;
-          const blob = new Blob([payload.data], { type: 'image/jpeg' });
-          createImageBitmap(blob, { premultiplyAlpha: 'none' }).then((bmp) => {
-            if (pendingBitmap) pendingBitmap.close();
-            pendingBitmap = bmp;
-          }).catch(() => {}).finally(() => {
-            isDecoding = false;
-          });
+          decodeNextFrame();
         }
       } else if (payload.tracks) {
         latestTracks = payload.tracks;
@@ -257,6 +279,7 @@ function ExamMonitor({ exam, participants, ws, connected, registerFrameHandler, 
     const unregister = registerFrameHandler(handleMessage);
     return () => {
       unregister();
+      queuedBuffer = null;
       if (rafId) cancelAnimationFrame(rafId);
       if (pendingBitmap) {
         pendingBitmap.close();
@@ -648,6 +671,8 @@ function ExamMonitor({ exam, participants, ws, connected, registerFrameHandler, 
               onDownloadReport={handleDownloadReport}
               downloadingReport={downloadingReport}
               onNavigateTab={onNavigateTab}
+              isAdmin={isAdmin}
+              onDeleteExam={onDeleteExam}
             />
           ) : (
             <CameraFeed
@@ -663,6 +688,7 @@ function ExamMonitor({ exam, participants, ws, connected, registerFrameHandler, 
               onToggleGrid={() => setShowGrid(!showGrid)}
               onTakeSnapshot={handleTakeSnapshot}
               fpsDisplayRef={fpsDisplayRef}
+              inViewDisplayRef={inViewDisplayRef}
               inViewCount={inViewCount}
               participantsCount={participants?.length || 0}
               hasActiveThreat={hasActiveThreat}
@@ -744,7 +770,7 @@ function ExamMonitor({ exam, participants, ws, connected, registerFrameHandler, 
 }
 
 // Apple HIG Exam Concluded Summary View
-function ExamCompletedView({ exam, participants, onPreviewFeed, onDownloadReport, downloadingReport, onNavigateTab }) {
+function ExamCompletedView({ exam, participants, onPreviewFeed, onDownloadReport, downloadingReport, onNavigateTab, isAdmin, onDeleteExam }) {
   const checkedInCount = participants ? participants.filter(p => p.status === 'CHECKED_IN').length : 0;
   const totalCount = (participants && participants.length > 0) ? participants.length : (exam?.num_students || 0);
   const attendancePercent = totalCount > 0 ? Math.round((checkedInCount / totalCount) * 100) : 100;
@@ -842,6 +868,17 @@ function ExamCompletedView({ exam, participants, onPreviewFeed, onDownloadReport
               <span>Download Video</span>
             </a>
           )}
+
+          {isAdmin && onDeleteExam && (
+            <button
+              onClick={() => onDeleteExam(exam?.exam_id)}
+              className="ess-btn-secondary px-4 py-2 rounded-xl text-xs font-medium flex items-center justify-center gap-1.5 text-[#ff3b30] hover:bg-[#ff3b30]/10 border border-[#ff3b30]/25 transition-colors cursor-pointer"
+              title="Permanently delete this concluded exam session"
+            >
+              <Trash2 size={13} />
+              <span>Delete Session</span>
+            </button>
+          )}
         </div>
 
         {/* Quick Navigation Footer */}
@@ -892,6 +929,7 @@ function CameraFeed({
   onToggleGrid,
   onTakeSnapshot,
   fpsDisplayRef,
+  inViewDisplayRef,
   inViewCount,
   participantsCount,
   hasActiveThreat,
@@ -1062,7 +1100,7 @@ function CameraFeed({
 
             <div className="hidden sm:flex items-center gap-1.5 pl-3 border-l border-white/15 text-[11px] text-white/70">
               <Users size={12} className="text-[#0a84ff]" />
-              <span>{inViewCount} In View</span>
+              <span ref={inViewDisplayRef}>{inViewCount} In View</span>
               {participantsCount > 0 && (
                 <span className="text-white/40 font-mono text-[10px]">
                   ({participantsCount} Enrolled)

@@ -367,6 +367,8 @@ class VideoAuditVLMVerificationResponse(BaseModel):
     incident_id: str
     vlm_verified: bool
     vlm_analysis: Optional[Dict[str, Any]] = None
+    audit_risk_score: Optional[float] = None
+    audit_total_violations: Optional[int] = None
     message: str
 
 

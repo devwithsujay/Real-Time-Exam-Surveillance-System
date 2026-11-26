@@ -153,17 +153,17 @@ export default function VideoAuditDesk({ user, exam }) {
           (selectedAuditId && freshList?.find((a) => a.audit_id === selectedAuditId)?.status === 'PROCESSING');
 
         if (stillActive && isMounted) {
-          timer = setTimeout(poll, 1500);
+          timer = setTimeout(poll, 800);
         }
       } catch (err) {
         console.error('Real-time audit sync poll error:', err);
         if (isMounted) {
-          timer = setTimeout(poll, 3000);
+          timer = setTimeout(poll, 2000);
         }
       }
     };
 
-    timer = setTimeout(poll, 1500);
+    timer = setTimeout(poll, 800);
 
     return () => {
       isMounted = false;
@@ -288,17 +288,10 @@ export default function VideoAuditDesk({ user, exam }) {
     if (!selectedAuditId || !incidentId) return;
     try {
       setVerifyingIncidentId(incidentId);
-      const res = await api.videoAudit.verifyIncidentVLM(selectedAuditId, incidentId);
-      if (selectedAudit && selectedAudit.incidents) {
-        setSelectedAudit({
-          ...selectedAudit,
-          incidents: selectedAudit.incidents.map(inc =>
-            inc.incident_id === incidentId
-              ? { ...inc, vlm_verified: true, vlm_analysis: res.vlm_analysis }
-              : inc
-          )
-        });
-      }
+      await api.videoAudit.verifyIncidentVLM(selectedAuditId, incidentId);
+      const updated = await api.videoAudit.get(selectedAuditId);
+      setSelectedAudit(updated);
+      await fetchAudits(false);
     } catch (err) {
       console.error('VLM verification error:', err);
       alert(`VLM verification failed: ${err.message || err}`);
@@ -314,6 +307,7 @@ export default function VideoAuditDesk({ user, exam }) {
       await api.videoAudit.verifyAllVLM(selectedAuditId);
       const updated = await api.videoAudit.get(selectedAuditId);
       setSelectedAudit(updated);
+      await fetchAudits(false);
     } catch (err) {
       console.error('Batch VLM verification error:', err);
       alert(`Batch VLM verification failed: ${err.message || err}`);
@@ -328,6 +322,7 @@ export default function VideoAuditDesk({ user, exam }) {
   });
 
   const totalDuration = duration || selectedAudit?.duration_seconds || 1;
+  const isAuditProcessing = selectedAudit && (selectedAudit.status === 'PROCESSING' || selectedAudit.status === 'PENDING');
 
   return (
     <div className="flex-1 flex flex-col h-full overflow-hidden bg-[#f5f5f7] dark:bg-[#000000] text-[#1d1d1f] dark:text-[#f5f5f7]">
@@ -539,188 +534,177 @@ export default function VideoAuditDesk({ user, exam }) {
                 </div>
               </div>
 
-              {/* Live Processing Indicator Banner */}
-              {(selectedAudit.status === 'PROCESSING' || selectedAudit.status === 'PENDING') && (
-                <div className="bg-[#0071e3]/5 dark:bg-[#0071e3]/10 border border-[#0071e3]/20 rounded-2xl p-4 sm:p-5">
-                  <div className="flex items-center justify-between gap-3 mb-2.5">
-                    <div className="flex items-center gap-2.5">
-                      <div className="w-8 h-8 rounded-xl bg-[#0071e3]/15 text-[#0071e3] flex items-center justify-center shrink-0">
-                        <RefreshCw size={16} className="animate-spin" />
-                      </div>
-                      <div>
-                        <h4 className="text-xs sm:text-sm font-semibold text-[#1d1d1f] dark:text-white">
-                          {selectedAudit.status === 'PENDING' ? 'Initializing AI Forensic Scanner...' : 'AI Forensic Scanner In Progress'}
-                        </h4>
-                        <p className="text-[11px] text-[#86868b]">
-                          Analyzing sampled frames with YOLOv8 & MediaPipe • {selectedAudit.processed_frames || 0} / {selectedAudit.total_frames || '?'} frames analyzed
-                        </p>
-                      </div>
+              {/* Viewport: Simple Processing Screen OR Video Player */}
+              {isAuditProcessing ? (
+                <div className="bg-[#1c1c1e] text-white rounded-3xl overflow-hidden border border-black/[0.08] dark:border-white/[0.08] shadow-sm relative flex flex-col items-center justify-center min-h-[380px] p-8 text-center">
+                  <div className="w-12 h-12 rounded-2xl bg-white/10 flex items-center justify-center mb-3 text-[#0071e3]">
+                    <RefreshCw size={22} className="animate-spin" />
+                  </div>
+                  <h3 className="text-base font-semibold tracking-tight text-white mb-1">
+                    Analyzing Video
+                  </h3>
+                  <p className="text-xs text-[#86868b] max-w-sm mb-6">
+                    Scanning footage and generating incident timeline. The video player will be available shortly.
+                  </p>
+
+                  <div className="w-full max-w-xs space-y-2">
+                    <div className="w-full bg-white/10 rounded-full h-1.5 overflow-hidden">
+                      <div
+                        className="bg-[#0071e3] h-full rounded-full transition-all duration-300"
+                        style={{ width: `${Math.max(6, Math.min(100, selectedAudit.progress_percent || 0))}%` }}
+                      />
                     </div>
-                    <div className="text-right">
-                      <span className="font-mono text-lg font-bold text-[#0071e3]">
-                        {Math.round(selectedAudit.progress_percent || 0)}%
-                      </span>
+                    <div className="flex items-center justify-between text-[11px] font-mono text-[#86868b]">
+                      <span>{selectedAudit.processed_frames ? `${selectedAudit.processed_frames} / ${selectedAudit.total_frames || '...'} frames` : 'Processing...'}</span>
+                      <span className="text-white font-medium">{Math.round(selectedAudit.progress_percent || 0)}%</span>
                     </div>
                   </div>
-
-                  {/* Animated Progress Bar */}
-                  <div className="w-full bg-black/10 dark:bg-white/10 rounded-full h-2 overflow-hidden">
-                    <div
-                      className="bg-gradient-to-r from-[#0071e3] to-[#47a3ff] h-full rounded-full transition-all duration-500 ease-out"
-                      style={{ width: `${Math.max(4, selectedAudit.progress_percent || 0)}%` }}
+                </div>
+              ) : (
+                /* HTML5 Video Player Frame & Tactical Controls */
+                <div className="bg-black rounded-3xl overflow-hidden border border-black/[0.08] dark:border-white/[0.1] shadow-lg relative flex flex-col">
+                  <div className="relative bg-black flex items-center justify-center min-h-[300px] max-h-[480px]">
+                    <video
+                      ref={videoRef}
+                      src={api.videoAudit.streamUrl(selectedAudit.audit_id)}
+                      onTimeUpdate={handleTimeUpdate}
+                      onLoadedMetadata={handleLoadedMetadata}
+                      onEnded={() => setPlaying(false)}
+                      className="w-full h-full max-h-[480px] object-contain cursor-pointer"
+                      onClick={togglePlay}
+                      playsInline
                     />
+
+                    {/* Big Center Play/Pause Overlay */}
+                    {!playing && (
+                      <button
+                        onClick={togglePlay}
+                        className="absolute w-16 h-16 rounded-full bg-white/20 hover:bg-white/30 backdrop-blur-md text-white flex items-center justify-center transition-transform hover:scale-105 cursor-pointer shadow-lg"
+                      >
+                        <Play size={28} className="fill-white translate-x-0.5" />
+                      </button>
+                    )}
+
+                    {/* Live Timecode Watermark Pill */}
+                    <div className="absolute top-3 left-3 bg-black/60 backdrop-blur-md text-white font-mono text-[11px] px-2.5 py-1 rounded-full border border-white/10 flex items-center gap-2">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#ff3b30] animate-ping" />
+                      <span>TIMECODE: {formatTime(currentTime)} / {formatTime(totalDuration)}</span>
+                    </div>
                   </div>
 
-                  <div className="flex items-center justify-between text-[11px] font-mono text-[#86868b] mt-2">
-                    <span>Violations flagged so far: <strong className="text-[#ff3b30]">{selectedAudit.total_violations || 0}</strong></span>
-                    <span>Current Risk: <strong className="text-[#ff9500]">{selectedAudit.risk_score || 0.0}</strong></span>
+                  {/* THE CORE HIGHLIGHT: Interactive Heatmap Scrub Bar */}
+                  <div className="p-4 bg-[#111114] border-t border-white/[0.08] space-y-3">
+                    {/* Heatmap Infraction Marker Track */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] font-mono text-[#86868b]">
+                        <span className="flex items-center gap-1.5">
+                          <Layers size={12} className="text-[#0071e3]" />
+                          <span>INCIDENT HEATMAP (CLICK TICK TO SEEK)</span>
+                        </span>
+                        <span>{selectedAudit.incidents?.length || 0} infractions plotted</span>
+                      </div>
+
+                      {/* Timeline Track with Infraction Ticks */}
+                      <div className="relative w-full h-7 bg-[#1c1c1e] rounded-xl border border-white/10 overflow-hidden flex items-center px-1 select-none">
+                        {/* Played Progress Bar */}
+                        <div
+                          className="absolute left-0 top-0 bottom-0 bg-[#0071e3]/20 border-r border-[#0071e3] pointer-events-none transition-all duration-100"
+                          style={{ width: `${(currentTime / totalDuration) * 100}%` }}
+                        />
+
+                        {/* Render All Infraction Heatmap Ticks */}
+                        {(selectedAudit.incidents || []).map((inc) => {
+                          const pct = Math.max(0, Math.min(100, (inc.timestamp_seconds / totalDuration) * 100));
+                          const sevStyle = SEVERITY_COLORS[inc.severity] || SEVERITY_COLORS.LOW;
+
+                          return (
+                            <button
+                              key={inc.incident_id}
+                              onClick={() => jumpToTime(inc.timestamp_seconds)}
+                              style={{ left: `calc(${pct}% - 4px)` }}
+                              title={`[${formatTime(inc.timestamp_seconds)}] ${inc.event_type} (${inc.severity}) - Click to jump`}
+                              className="absolute top-1 bottom-1 w-2 rounded-full cursor-pointer hover:scale-150 transition-transform z-10 group"
+                            >
+                              <span
+                                className="w-full h-full block rounded-full shadow-xs"
+                                style={{ backgroundColor: sevStyle.pin }}
+                              />
+                            </button>
+                          );
+                        })}
+
+                        {/* Current Time Cursor Needle */}
+                        <div
+                          className="absolute top-0 bottom-0 w-0.5 bg-white z-20 pointer-events-none"
+                          style={{ left: `${(currentTime / totalDuration) * 100}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Standard Video Seek Slider & Controls */}
+                    <div className="flex items-center gap-3 text-white">
+                      <button
+                        onClick={togglePlay}
+                        className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center transition-colors cursor-pointer"
+                      >
+                        {playing ? <Pause size={14} /> : <Play size={14} className="fill-white translate-x-0.5" />}
+                      </button>
+
+                      <button
+                        onClick={() => jumpToTime(0)}
+                        className="p-1.5 text-[#86868b] hover:text-white transition-colors cursor-pointer"
+                        title="Rewind to start"
+                      >
+                        <RotateCcw size={14} />
+                      </button>
+
+                      {/* Scrub Slider */}
+                      <input
+                        type="range"
+                        min={0}
+                        max={totalDuration}
+                        step={0.1}
+                        value={currentTime}
+                        onChange={(e) => jumpToTime(parseFloat(e.target.value))}
+                        className="flex-1 h-1.5 bg-white/20 rounded-full accent-[#0071e3] cursor-pointer"
+                      />
+
+                      {/* Timecode readout */}
+                      <span className="font-mono text-xs text-[#86868b] min-w-[90px] text-right">
+                        {formatTime(currentTime)} / {formatTime(totalDuration)}
+                      </span>
+
+                      {/* Playback Rate Selector */}
+                      <div className="flex items-center bg-white/10 rounded-lg p-0.5 text-xs font-mono">
+                        {[1, 1.5, 2, 4].map((rate) => (
+                          <button
+                            key={rate}
+                            onClick={() => changePlaybackRate(rate)}
+                            className={`px-1.5 py-0.5 rounded-md cursor-pointer transition-colors ${
+                              playbackRate === rate ? 'bg-[#0071e3] text-white font-bold' : 'text-[#86868b] hover:text-white'
+                            }`}
+                          >
+                            {rate}x
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* Mute toggle */}
+                      <button
+                        onClick={() => {
+                          if (videoRef.current) {
+                            videoRef.current.muted = !muted;
+                            setMuted(!muted);
+                          }
+                        }}
+                        className="p-1.5 text-[#86868b] hover:text-white transition-colors cursor-pointer"
+                      >
+                        {muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}
-
-              {/* HTML5 Video Player Frame & Tactical Controls */}
-              <div className="bg-black rounded-3xl overflow-hidden border border-black/[0.08] dark:border-white/[0.1] shadow-lg relative flex flex-col">
-                <div className="relative bg-black flex items-center justify-center min-h-[300px] max-h-[480px]">
-                  <video
-                    ref={videoRef}
-                    src={api.videoAudit.streamUrl(selectedAudit.audit_id)}
-                    onTimeUpdate={handleTimeUpdate}
-                    onLoadedMetadata={handleLoadedMetadata}
-                    onEnded={() => setPlaying(false)}
-                    className="w-full h-full max-h-[480px] object-contain cursor-pointer"
-                    onClick={togglePlay}
-                    playsInline
-                  />
-
-                  {/* Big Center Play/Pause Overlay */}
-                  {!playing && (
-                    <button
-                      onClick={togglePlay}
-                      className="absolute w-16 h-16 rounded-full bg-white/20 hover:bg-white/30 backdrop-blur-md text-white flex items-center justify-center transition-transform hover:scale-105 cursor-pointer shadow-lg"
-                    >
-                      <Play size={28} className="fill-white translate-x-0.5" />
-                    </button>
-                  )}
-
-                  {/* Live Timecode Watermark Pill */}
-                  <div className="absolute top-3 left-3 bg-black/60 backdrop-blur-md text-white font-mono text-[11px] px-2.5 py-1 rounded-full border border-white/10 flex items-center gap-2">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#ff3b30] animate-ping" />
-                    <span>TIMECODE: {formatTime(currentTime)} / {formatTime(totalDuration)}</span>
-                  </div>
-                </div>
-
-                {/* THE CORE HIGHLIGHT: Interactive Heatmap Scrub Bar */}
-                <div className="p-4 bg-[#111114] border-t border-white/[0.08] space-y-3">
-                  {/* Heatmap Infraction Marker Track */}
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px] font-mono text-[#86868b]">
-                      <span className="flex items-center gap-1.5">
-                        <Layers size={12} className="text-[#0071e3]" />
-                        <span>INCIDENT HEATMAP (CLICK TICK TO SEEK)</span>
-                      </span>
-                      <span>{selectedAudit.incidents?.length || 0} infractions plotted</span>
-                    </div>
-
-                    {/* Timeline Track with Infraction Ticks */}
-                    <div className="relative w-full h-7 bg-[#1c1c1e] rounded-xl border border-white/10 overflow-hidden flex items-center px-1 select-none">
-                      {/* Played Progress Bar */}
-                      <div
-                        className="absolute left-0 top-0 bottom-0 bg-[#0071e3]/20 border-r border-[#0071e3] pointer-events-none transition-all duration-100"
-                        style={{ width: `${(currentTime / totalDuration) * 100}%` }}
-                      />
-
-                      {/* Render All Infraction Heatmap Ticks */}
-                      {(selectedAudit.incidents || []).map((inc) => {
-                        const pct = Math.max(0, Math.min(100, (inc.timestamp_seconds / totalDuration) * 100));
-                        const sevStyle = SEVERITY_COLORS[inc.severity] || SEVERITY_COLORS.LOW;
-
-                        return (
-                          <button
-                            key={inc.incident_id}
-                            onClick={() => jumpToTime(inc.timestamp_seconds)}
-                            style={{ left: `calc(${pct}% - 4px)` }}
-                            title={`[${formatTime(inc.timestamp_seconds)}] ${inc.event_type} (${inc.severity}) - Click to jump`}
-                            className="absolute top-1 bottom-1 w-2 rounded-full cursor-pointer hover:scale-150 transition-transform z-10 group"
-                          >
-                            <span
-                              className="w-full h-full block rounded-full shadow-xs"
-                              style={{ backgroundColor: sevStyle.pin }}
-                            />
-                          </button>
-                        );
-                      })}
-
-                      {/* Current Time Cursor Needle */}
-                      <div
-                        className="absolute top-0 bottom-0 w-0.5 bg-white z-20 pointer-events-none"
-                        style={{ left: `${(currentTime / totalDuration) * 100}%` }}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Standard Video Seek Slider & Controls */}
-                  <div className="flex items-center gap-3 text-white">
-                    <button
-                      onClick={togglePlay}
-                      className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center transition-colors cursor-pointer"
-                    >
-                      {playing ? <Pause size={14} /> : <Play size={14} className="fill-white translate-x-0.5" />}
-                    </button>
-
-                    <button
-                      onClick={() => jumpToTime(0)}
-                      className="p-1.5 text-[#86868b] hover:text-white transition-colors cursor-pointer"
-                      title="Rewind to start"
-                    >
-                      <RotateCcw size={14} />
-                    </button>
-
-                    {/* Scrub Slider */}
-                    <input
-                      type="range"
-                      min={0}
-                      max={totalDuration}
-                      step={0.1}
-                      value={currentTime}
-                      onChange={(e) => jumpToTime(parseFloat(e.target.value))}
-                      className="flex-1 h-1.5 bg-white/20 rounded-full accent-[#0071e3] cursor-pointer"
-                    />
-
-                    {/* Timecode readout */}
-                    <span className="font-mono text-xs text-[#86868b] min-w-[90px] text-right">
-                      {formatTime(currentTime)} / {formatTime(totalDuration)}
-                    </span>
-
-                    {/* Playback Rate Selector */}
-                    <div className="flex items-center bg-white/10 rounded-lg p-0.5 text-xs font-mono">
-                      {[1, 1.5, 2, 4].map((rate) => (
-                        <button
-                          key={rate}
-                          onClick={() => changePlaybackRate(rate)}
-                          className={`px-1.5 py-0.5 rounded-md cursor-pointer transition-colors ${
-                            playbackRate === rate ? 'bg-[#0071e3] text-white font-bold' : 'text-[#86868b] hover:text-white'
-                          }`}
-                        >
-                          {rate}x
-                        </button>
-                      ))}
-                    </div>
-
-                    {/* Mute toggle */}
-                    <button
-                      onClick={() => {
-                        if (videoRef.current) {
-                          videoRef.current.muted = !muted;
-                          setMuted(!muted);
-                        }
-                      }}
-                      className="p-1.5 text-[#86868b] hover:text-white transition-colors cursor-pointer"
-                    >
-                      {muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
-                    </button>
-                  </div>
-                </div>
-              </div>
 
               {/* Infraction Filter Tabs & Evidence Feed */}
               <div className="space-y-3">
@@ -761,7 +745,13 @@ export default function VideoAuditDesk({ user, exam }) {
                   </div>
                 </div>
 
-                {filteredIncidents.length === 0 ? (
+                {isAuditProcessing ? (
+                  <div className="bg-white dark:bg-[#1c1c1e] border border-black/[0.08] dark:border-white/[0.08] rounded-2xl p-8 text-center">
+                    <p className="text-xs text-[#86868b]">
+                      Infractions and snapshots will appear here once analysis completes.
+                    </p>
+                  </div>
+                ) : filteredIncidents.length === 0 ? (
                   <div className="bg-white dark:bg-[#1c1c1e] border border-black/[0.08] dark:border-white/[0.08] rounded-2xl p-8 text-center text-xs text-[#86868b]">
                     No infractions matching severity criteria.
                   </div>
@@ -779,6 +769,8 @@ export default function VideoAuditDesk({ user, exam }) {
                           vlmData = typeof inc.vlm_analysis === 'string' ? JSON.parse(inc.vlm_analysis) : inc.vlm_analysis;
                         } catch (e) {}
                       }
+
+                      const isExonerated = vlmData && (vlmData.verdict === 'FALSE_POSITIVE' || vlmData.false_positive === true || (inc.description && inc.description.includes('VLM Exonerated')));
 
                       return (
                         <div
@@ -806,9 +798,15 @@ export default function VideoAuditDesk({ user, exam }) {
                             {/* Infraction Details */}
                             <div className="flex-1 min-w-0">
                               <div className="flex items-center justify-between gap-1 mb-1">
-                                <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border uppercase tracking-wider font-semibold ${sevStyle.bg}`}>
-                                  {inc.severity}
-                                </span>
+                                {isExonerated ? (
+                                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full border uppercase tracking-wider font-semibold bg-[#34c759]/15 text-[#34c759] border-[#34c759]/30">
+                                    EXONERATED
+                                  </span>
+                                ) : (
+                                  <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border uppercase tracking-wider font-semibold ${sevStyle.bg}`}>
+                                    {inc.severity}
+                                  </span>
+                                )}
                                 <button
                                   onClick={() => jumpToTime(inc.timestamp_seconds)}
                                   className="flex items-center gap-1 font-mono text-xs text-[#0071e3] hover:underline font-semibold cursor-pointer"
@@ -834,11 +832,17 @@ export default function VideoAuditDesk({ user, exam }) {
 
                           {/* VLM Inspection Section */}
                           {inc.vlm_verified && vlmData ? (
-                            <div className="p-2.5 rounded-xl bg-[#0071e3]/5 dark:bg-[#0071e3]/10 border border-[#0071e3]/15 text-[11px] text-[#1d1d1f] dark:text-[#f5f5f7]">
+                            <div className={`p-2.5 rounded-xl border text-[11px] ${
+                              isExonerated
+                                ? 'bg-[#34c759]/10 border-[#34c759]/25 text-[#1d1d1f] dark:text-[#f5f5f7]'
+                                : 'bg-[#0071e3]/5 dark:bg-[#0071e3]/10 border-[#0071e3]/15 text-[#1d1d1f] dark:text-[#f5f5f7]'
+                            }`}>
                               <div className="flex items-center justify-between gap-1 mb-1">
-                                <div className="flex items-center gap-1 font-semibold text-[#0071e3] text-[10px] uppercase tracking-wider">
+                                <div className={`flex items-center gap-1 font-semibold text-[10px] uppercase tracking-wider ${
+                                  isExonerated ? 'text-[#34c759]' : 'text-[#0071e3]'
+                                }`}>
                                   <Sparkles size={11} />
-                                  <span>VLM Forensic Verdict ({vlmData.model || 'Vision AI'})</span>
+                                  <span>{isExonerated ? 'VLM Exonerated (False Positive Dismissed)' : `VLM Forensic Verdict (${vlmData.model || 'Vision AI'})`}</span>
                                 </div>
                                 <span className="text-[10px] font-mono text-[#86868b]">
                                   {Math.round((vlmData.confidence || 0.8) * 100)}% Conf

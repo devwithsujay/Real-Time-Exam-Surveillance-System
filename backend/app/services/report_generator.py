@@ -1,3 +1,4 @@
+import html
 from io import BytesIO
 from datetime import datetime
 from os.path import isfile
@@ -103,10 +104,11 @@ def generate_pdf_report(exam, stats, participants, events) -> bytes:
                 img = Paragraph("[Screenshot unavailable]", styles["Normal"])
             ts = event.timestamp.strftime("%Y-%m-%d %H:%M:%S") if event.timestamp else "-"
             sev_color = _SEV_COLORS.get(event.severity.value if hasattr(event.severity, "value") else str(event.severity), colors.black)
+            clean_desc = html.escape(event.description or "")
             caption = Paragraph(
                 f"<b>{event.event_type.value if hasattr(event.event_type, 'value') else event.event_type}</b> "
                 f"&nbsp;|&nbsp; <font color='#{sev_color.hexval()[2:]}'><b>{getattr(event.severity, 'value', event.severity)}</b></font> "
-                f"&nbsp;|&nbsp; {ts} &nbsp;|&nbsp; {event.description or ''}",
+                f"&nbsp;|&nbsp; {ts} &nbsp;|&nbsp; {clean_desc}",
                 caption_style,
             )
             elements.append(KeepTogether([img, caption]))

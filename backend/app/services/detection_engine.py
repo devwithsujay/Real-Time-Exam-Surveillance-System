@@ -102,13 +102,54 @@ class DetectionEngine:
                 timestamp=time.time()
             )
         except Exception as e:
-            logger.error(f"Track error: {e}")
-            return DetectionResult(
-                detections=[],
-                inference_time_ms=(time.time() - start_time) * 1000,
-                frame_number=frame_number,
-                timestamp=time.time()
-            )
+            logger.debug(f"Track error, falling back to direct detection: {e}")
+            try:
+                res_fallback = self.model.predict(
+                    frame,
+                    conf=self.confidence_threshold,
+                    iou=self.nms_threshold,
+                    classes=self.target_classes,
+                    imgsz=640,
+                    verbose=False,
+                    device=self.device
+                )
+                detections = self._parse_results(res_fallback[0])
+                inference_time = (time.time() - start_time) * 1000
+                return DetectionResult(
+                    detections=detections,
+                    inference_time_ms=inference_time,
+                    frame_number=frame_number,
+                    timestamp=time.time()
+                )
+            except Exception as e2:
+                logger.error(f"Detection fallback error: {e2}")
+                return DetectionResult(
+                    detections=[],
+                    inference_time_ms=(time.time() - start_time) * 1000,
+                    frame_number=frame_number,
+                    timestamp=time.time()
+                )
+
+    def reset_tracker(self):
+        """Reset internal tracker state and global track IDs for a clean, deterministic video run."""
+        try:
+            from ultralytics.trackers.basetrack import BaseTrack
+            if hasattr(BaseTrack, "reset_id"):
+                BaseTrack.reset_id()
+            elif hasattr(BaseTrack, "_count"):
+                BaseTrack._count = 0
+        except Exception as e:
+            logger.debug(f"BaseTrack ID reset notice: {e}")
+
+        try:
+            if hasattr(self.model, "predictor") and self.model.predictor is not None:
+                if hasattr(self.model.predictor, "trackers"):
+                    for tracker in self.model.predictor.trackers:
+                        if hasattr(tracker, "reset"):
+                            tracker.reset()
+                self.model.predictor.trackers = []
+        except Exception as e:
+            logger.debug(f"Tracker reset notice: {e}")
 
     def detect(self, frame: np.ndarray, frame_number: int = 0) -> DetectionResult:
         """
@@ -212,7 +253,7 @@ class DetectionEngine:
             if masks is not None and i < len(masks):
                 mask = masks[i]
 
-            tid = int(track_ids[i]) if track_ids is not None and i < len(track_ids) else None
+            tid = int(track_ids[i]) if track_ids is not None and i < len(track_ids) else (i + 1)
 
             detections.append(Detection(
                 class_name=class_name,

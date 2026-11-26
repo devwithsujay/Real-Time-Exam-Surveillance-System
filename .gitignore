@@ -103,6 +103,7 @@ temp/
 
 # Scratch & Local Reports
 backend/scratch/
+backend/.ultralytics/
 backend/scratch_*.jpg
 backend/test_moving_places.py
 reports/

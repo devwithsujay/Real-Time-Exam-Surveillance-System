@@ -89,6 +89,7 @@ export const api = {
     create: (data) => request('/api/exams', { method: 'POST', body: JSON.stringify(data) }),
     update: (examId, data) => request(`/api/exams/${examId}`, { method: 'PUT', body: JSON.stringify(data) }),
     delete: (examId) => request(`/api/exams/${examId}`, { method: 'DELETE' }),
+    cleanupZeroAnomalies: () => request('/api/exams-cleanup-zero-anomalies', { method: 'DELETE' }),
     start: (examId, recordFullSession = null) => {
       const qs = recordFullSession !== null ? `?record_full_session=${recordFullSession}` : '';
       return request(`/api/exams/${examId}/start${qs}`, { method: 'POST' });
