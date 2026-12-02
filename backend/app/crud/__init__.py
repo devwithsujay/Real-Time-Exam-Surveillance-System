@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Dict, Any
 import json
+import re
 import uuid
 
 from sqlalchemy.orm import Session
@@ -43,11 +44,24 @@ def _serialize_settings(settings_val: Any) -> Optional[str]:
         return str(settings_val)
 
 
+def _to_utc(dt: datetime) -> datetime:
+    return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def format_exam_name_with_date(exam_name: str, scheduled_at: datetime) -> str:
+    """Ensure exam_name ends with YYYY-MM-DD without duplicating an existing trailing date."""
+    name = exam_name.strip()
+    if re.search(r"\b\d{4}-\d{2}-\d{2}\)?$", name):
+        return name[:255]
+    suffix = f" - {scheduled_at.date().isoformat()}"
+    return f"{name[:255 - len(suffix)].rstrip()}{suffix}"
+
+
 def create_exam(db: Session, exam: ExamCreate) -> Exam:
-    start_time = exam.start_time or utcnow()
-    end_time = exam.end_time or (start_time + timedelta(minutes=exam.duration_minutes))
+    start_time = _to_utc(exam.start_time) if exam.start_time else utcnow()
+    end_time = _to_utc(exam.end_time) if exam.end_time else (start_time + timedelta(minutes=exam.duration_minutes))
     db_exam = Exam(
-        exam_name=exam.exam_name,
+        exam_name=format_exam_name_with_date(exam.exam_name, start_time),
         start_time=start_time,
         end_time=end_time,
         duration_minutes=exam.duration_minutes,
@@ -71,6 +85,9 @@ def update_exam(db: Session, exam_id, exam_update: ExamUpdate) -> Optional[Exam]
     update_data = exam_update.model_dump(exclude_unset=True)
     if 'settings' in update_data:
         update_data['settings'] = _serialize_settings(update_data['settings'])
+    for time_field in ('start_time', 'end_time'):
+        if update_data.get(time_field) is not None:
+            update_data[time_field] = _to_utc(update_data[time_field])
 
     for field, value in update_data.items():
         setattr(db_exam, field, value)

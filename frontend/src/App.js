@@ -20,6 +20,15 @@ import { api } from './services/api';
 
 const WS_BASE = process.env.REACT_APP_WS_URL || 'ws://127.0.0.1:8000/ws';
 
+function formatScheduledDateTime(isoStr) {
+  if (!isoStr) return '—';
+  const normalized = /(?:Z|[+-]\d{2}:\d{2})$/.test(isoStr) ? isoStr : `${isoStr}Z`;
+  const d = new Date(normalized);
+  return Number.isNaN(d.getTime())
+    ? isoStr
+    : d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+}
+
 function SurveillanceDashboard() {
   const { user, token, logout, isAdmin, isProctor } = useAuth();
   const isAuditor = user?.role === 'AUDITOR' || isAdmin;
@@ -767,6 +776,14 @@ function SurveillanceDashboard() {
                   {displayExam.status.replace('_', ' ')}
                 </span>
               </div>
+              {displayExam.start_time && (
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[#86868b]">Scheduled</span>
+                  <span className="font-mono text-[#1d1d1f] dark:text-white/90">
+                    {formatScheduledDateTime(displayExam.start_time)}
+                  </span>
+                </div>
+              )}
 
               {isAdmin ? (
                 <>

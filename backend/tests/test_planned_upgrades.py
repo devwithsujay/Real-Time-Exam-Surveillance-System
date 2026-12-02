@@ -398,3 +398,36 @@ def test_streaming_performance_and_event_logger_preencoded():
     ts, stored_bytes = el.clip_writer.camera_buffers[0][0]
     assert stored_bytes == dummy_jpeg
 
+
+def test_exam_scheduled_date_and_name_suffix():
+    from datetime import timedelta
+    from app.crud import create_exam, delete_exam
+    from app.schemas import ExamCreate
+
+    init_db()
+    db = get_db_session()
+    created_ids = []
+    try:
+        scheduled = datetime(2026, 12, 15, 9, 30, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        exam_a = create_exam(db, ExamCreate(
+            exam_name="CS204 Final",
+            start_time=scheduled,
+            duration_minutes=90,
+        ))
+        created_ids.append(exam_a.exam_id)
+        assert exam_a.exam_name == "CS204 Final - 2026-12-15"
+        assert exam_a.start_time.replace(tzinfo=None) == datetime(2026, 12, 15, 4, 0)
+
+        exam_b = create_exam(db, ExamCreate(
+            exam_name="CS204 Final - 2026-12-15",
+            start_time=scheduled,
+            duration_minutes=90,
+        ))
+        created_ids.append(exam_b.exam_id)
+        assert exam_b.exam_name == "CS204 Final - 2026-12-15"
+    finally:
+        for eid in created_ids:
+            delete_exam(db, eid)
+        db.close()
+
+

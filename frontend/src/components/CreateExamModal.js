@@ -1,10 +1,24 @@
 import React, { useState, useEffect } from 'react';
-import { X, Clock, Users, MapPin, CalendarPlus, Camera, Sparkles } from 'lucide-react';
+import { X, Clock, Users, MapPin, Calendar, CalendarPlus, Camera, Sparkles } from 'lucide-react';
 import api from '../services/api';
+
+function toLocalDatetimeInput(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function formatExamNameWithDate(rawName, dateStr) {
+  const name = (rawName || '').trim();
+  if (!name || !dateStr) return name;
+  if (/\b\d{4}-\d{2}-\d{2}\)?$/.test(name)) return name.slice(0, 255);
+  const suffix = ` - ${dateStr}`;
+  return `${name.slice(0, 255 - suffix.length).trimEnd()}${suffix}`;
+}
 
 function CreateExamModal({ onClose, onSubmit }) {
   const [form, setForm] = useState({
     exam_name: '',
+    scheduled_at: toLocalDatetimeInput(),
     duration_minutes: 120,
     location: '',
     num_students: 30,
@@ -44,13 +58,21 @@ function CreateExamModal({ onClose, onSubmit }) {
     loadCameras();
   }, []);
 
+  const scheduledDatePart = (form.scheduled_at && /^\d{4}-\d{2}-\d{2}/.test(form.scheduled_at))
+    ? form.scheduled_at.slice(0, 10)
+    : toLocalDatetimeInput().slice(0, 10);
+  const previewExamName = formatExamNameWithDate(form.exam_name, scheduledDatePart);
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     setSubmitting(true);
     try {
       const selectedCam = cameras.find(c => String(c.source) === String(form.camera_source));
+      const parsedDate = form.scheduled_at ? new Date(form.scheduled_at) : new Date();
+      const scheduledDate = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
       const payload = {
-        exam_name: form.exam_name,
+        exam_name: formatExamNameWithDate(form.exam_name, scheduledDatePart),
+        start_time: scheduledDate.toISOString(),
         duration_minutes: form.duration_minutes,
         location: form.location,
         num_students: form.num_students,
@@ -104,6 +126,25 @@ function CreateExamModal({ onClose, onSubmit }) {
               className="w-full bg-black/[0.03] dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-xl px-3.5 py-2.5 text-xs text-[#1d1d1f] dark:text-white placeholder-[#86868b]/60 focus:outline-none focus:border-[#0071e3] focus:ring-4 focus:ring-[#0071e3]/15 transition-all"
               placeholder="e.g. CS204 Advanced Algorithms Final Evaluation"
             />
+            {form.exam_name.trim() && (
+              <p className="mt-1 text-[10px] text-[#86868b] dark:text-[#a1a1a6] truncate">
+                Saved as: <span className="font-medium text-[#1d1d1f] dark:text-white">{previewExamName}</span>
+              </p>
+            )}
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-[#86868b] dark:text-[#a1a1a6] mb-1.5">Scheduled Date &amp; Time</label>
+            <div className="relative">
+              <Calendar className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#86868b] pointer-events-none" />
+              <input
+                type="datetime-local"
+                required
+                value={form.scheduled_at}
+                onChange={(e) => setForm({ ...form, scheduled_at: e.target.value })}
+                className="w-full pl-9 pr-3.5 py-2.5 bg-black/[0.03] dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-xl text-xs text-[#1d1d1f] dark:text-white focus:outline-none focus:border-[#0071e3] focus:ring-4 focus:ring-[#0071e3]/15 transition-all"
+              />
+            </div>
           </div>
 
           {/* Camera Selection Section */}

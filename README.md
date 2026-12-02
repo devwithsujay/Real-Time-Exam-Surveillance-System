@@ -71,7 +71,7 @@ An autonomous AI-powered exam surveillance and proctoring platform named after *
 
 ## 🏛️ Formal Architecture & Methodology
 
-ARGUS is designed around a multi-tier decoupled surveillance architecture. Comprehensive formal diagrams for research papers and IEEE-style project reports are maintained in [CHAPTER_2_DIAGRAMS.md](CHAPTER_2_DIAGRAMS.md) and [MASTER_PROCTORING_ARCHITECTURE.md](MASTER_PROCTORING_ARCHITECTURE.md).
+ARGUS is designed around a multi-tier decoupled surveillance architecture. Comprehensive formal diagrams for research papers and IEEE-style project reports are maintained in [docs/CHAPTER_2_DIAGRAMS.md](docs/CHAPTER_2_DIAGRAMS.md) and [docs/MASTER_PROCTORING_ARCHITECTURE.md](docs/MASTER_PROCTORING_ARCHITECTURE.md).
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
@@ -200,7 +200,7 @@ flowchart LR
 ```
 
 > [!NOTE]
-> Additional formal IEEE/university project report diagrams (including Head Pose Euler vectors, Neighbour Peeking spatial geometry, and Frame Queue thread models) are available in [CHAPTER_2_DIAGRAMS.md](CHAPTER_2_DIAGRAMS.md).
+> Additional formal IEEE/university project report diagrams (including Head Pose Euler vectors, Neighbour Peeking spatial geometry, and Frame Queue thread models) are available in [docs/CHAPTER_2_DIAGRAMS.md](docs/CHAPTER_2_DIAGRAMS.md).
 
 ---
 
@@ -481,11 +481,14 @@ Real-Time-Exam-Surveillance-System/
 ├── stop_project.bat                 # 1-click service shutdown
 ├── run_all.bat                      # Unified test & launch script
 ├── test_surveillance_system.py      # Full test runner & benchmark suite
-├── CHAPTER_2_DIAGRAMS.md            # Formal report methodology diagrams
-├── MASTER_PROCTORING_ARCHITECTURE.md# Comprehensive proctoring architecture specification
-├── Planned.md                       # Upgrade specifications & testing matrix
-├── SYSTEM_OVERVIEW.md               # Detailed system architecture document
-├── TODO.md                          # Production scaling roadmap & guides
+├── docs/                            # Architecture, roadmap & testing documentation
+│   ├── CHAPTER_2_DIAGRAMS.md        # Formal report methodology diagrams
+│   ├── MASTER_PROCTORING_ARCHITECTURE.md # Comprehensive proctoring architecture specification
+│   ├── MASTER_PROCTORING_ARCHITECTURE.pdf # PDF export of proctoring architecture
+│   ├── Planned.md                   # Upgrade specifications & testing matrix
+│   ├── SYSTEM_OVERVIEW.md           # Detailed system architecture document
+│   ├── TESTING_GUIDE.md             # Automated verification test suite guide
+│   └── TODO.md                      # Production scaling roadmap & guides
 ├── .env.example                     # Environment configuration template
 ├── .gitignore                       # Production gitignore rules
 └── README.md                        # Project documentation
@@ -545,7 +548,7 @@ cd frontend && npm run build
 
 ## 🗺️ Production Scaling Roadmap
 
-For engineering teams looking to scale ARGUS from single-room testing to high-concurrency campus deployments, refer to the complete technical blueprint and implementation guides in **[TODO.md](TODO.md)**:
+For engineering teams looking to scale ARGUS from single-room testing to high-concurrency campus deployments, refer to the complete technical blueprint and implementation guides in **[docs/TODO.md](docs/TODO.md)**:
 
 - **Phase 1**: High-Concurrency PostgreSQL Pool & Alembic Database Migrations
 - **Phase 2**: Decoupled AI Inference Worker Pool (Celery + Redis / Ray Serve GPU workers)

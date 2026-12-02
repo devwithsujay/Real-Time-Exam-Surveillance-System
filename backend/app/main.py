@@ -1646,10 +1646,13 @@ async def get_exam_analytics_endpoint(exam_id: UUID, db: Session = Depends(get_d
 
     # Lightweight index projection query for timestamps only (avoids loading 1000 full ORM entities)
     rows = db.query(Event.timestamp).filter(Event.exam_id == exam_id_str).all()
+    baseline = db_exam.started_at or db_exam.start_time
     timeline = {}
     for (ts,) in rows:
-        if ts and db_exam.start_time:
-            minute = int((ts - db_exam.start_time).total_seconds() / 60)
+        if ts and baseline:
+            ts_utc = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts
+            base_utc = baseline.replace(tzinfo=timezone.utc) if baseline.tzinfo is None else baseline
+            minute = max(0, int((ts_utc - base_utc).total_seconds() / 60))
             timeline[minute] = timeline.get(minute, 0) + 1
 
     event_timeline = [{"minute": m, "events": c} for m, c in sorted(timeline.items())]
